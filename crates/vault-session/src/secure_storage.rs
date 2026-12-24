@@ -145,13 +145,16 @@ fn account_key(profile_id: &str) -> String {
     format!("{profile_id}_refreshToken")
 }
 
-/// Profile id is the last component of the profile data directory (`profiles/<id>`).
+/// Name under which the token of the profile in `data_dir` is stored.
+///
+/// Includes the whole path: every installation has a profile called "default", and a test or
+/// second installation must not overwrite the token of another one.
 pub fn profile_id_from_data_dir(data_dir: &Path) -> Option<String> {
-    data_dir
-        .file_name()
-        .and_then(|n| n.to_str())
-        .filter(|s| !s.is_empty())
-        .map(str::to_string)
+    use sha2::{Digest, Sha256};
+    let name = data_dir.file_name()?.to_str().filter(|s| !s.is_empty())?;
+    let digest = Sha256::digest(data_dir.as_os_str().as_encoded_bytes());
+    let path: String = digest[..6].iter().map(|b| format!("{b:02x}")).collect();
+    Some(format!("{name}-{path}"))
 }
 
 pub fn set_refresh_token(profile_id: &str, token: &str) -> Result<(), String> {
@@ -191,11 +194,20 @@ mod tests {
     }
 
     #[test]
-    fn profile_id_from_dir() {
-        assert_eq!(
-            profile_id_from_data_dir(Path::new("/data/profiles/work")).as_deref(),
-            Some("work")
-        );
-        assert_eq!(profile_id_from_data_dir(Path::new("/")).as_deref(), None);
+    fn token_name_depends_on_the_whole_path() {
+        let name = |p: &str| profile_id_from_data_dir(Path::new(p));
+        assert!(name("/data/profiles/work").unwrap().starts_with("work-"));
+        assert_eq!(name("/data/profiles/work"), name("/data/profiles/work"));
+        assert_ne!(name("/data/profiles/work"), name("/other/profiles/work"));
+        assert_eq!(name("/"), None);
+    }
+
+    /// The keyring crate falls back to a mock when built without platform features. Tokens then
+    /// look saved but vanish on exit, and every start is a new login.
+    #[test]
+    fn tokens_outlive_the_process() {
+        use keyring::credential::CredentialPersistence;
+        let persistence = keyring::default::default_credential_builder().persistence();
+        assert!(matches!(persistence, CredentialPersistence::UntilDelete));
     }
 }

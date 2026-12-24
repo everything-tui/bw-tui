@@ -262,7 +262,7 @@ impl Session {
         if let Ok(pre) = self.client.prelogin(&email).await {
             self.remember_kdf(pre.to_kdf_params());
         }
-        self.persist_auth()?;
+        self.save_login();
         self.touch();
         self.sync().await?;
         Ok(DeviceLoginStatus::Approved)
@@ -377,7 +377,7 @@ impl Session {
         if let Ok(pre) = self.client.prelogin(&pending.email).await {
             self.remember_kdf(pre.to_kdf_params());
         }
-        self.persist_auth()?;
+        self.save_login();
         Ok(())
     }
 

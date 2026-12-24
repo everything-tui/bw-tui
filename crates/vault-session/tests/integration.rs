@@ -1,15 +1,19 @@
 //! Integration tests against a local Vaultwarden instance.
 //!
 //! Requires: `docker compose -f docker/compose.yml up -d`
-//! Server: http://127.0.0.1:8080
+//! Server: `VAULTWARDEN_URL`, or http://127.0.0.1:8080
 
-use vault_session::{LoginDraft, LoginResult, NoteDraft, Session, SessionStatus};
+use std::sync::Arc;
 
-const SERVER: &str = "http://127.0.0.1:8080";
+use vault_session::{
+    set_refresh_token_store_for_tests, LoginDraft, LoginResult, MemoryRefreshTokenStore, NoteDraft,
+    Session, SessionStatus,
+};
+
 const PASSWORD: &str = "TestPassword123!";
 
-async fn server_up() -> bool {
-    reqwest::get(format!("{SERVER}/alive"))
+async fn server_up(server: &str) -> bool {
+    reqwest::get(format!("{server}/alive"))
         .await
         .map(|r| r.status().is_success())
         .unwrap_or(false)
@@ -17,10 +21,15 @@ async fn server_up() -> bool {
 
 #[tokio::test]
 async fn e2e_register_login_crud() {
-    if !server_up().await {
-        eprintln!("SKIP: Vaultwarden not running at {SERVER}");
+    let server =
+        std::env::var("VAULTWARDEN_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".into());
+    if !server_up(&server).await {
+        eprintln!("SKIP: Vaultwarden not running at {server}");
         return;
     }
+    // Leave the real profile and keychain alone.
+    set_refresh_token_store_for_tests(Some(Arc::new(MemoryRefreshTokenStore::new())));
+    let dir = tempfile::tempdir().unwrap();
 
     let email = format!(
         "test{}@example.com",
@@ -30,7 +39,7 @@ async fn e2e_register_login_crud() {
             .as_millis()
     );
 
-    let mut session = Session::new(SERVER).expect("session");
+    let mut session = Session::with_data_dir(&server, dir.path().join("p")).expect("session");
 
     // Register (idempotent if already exists)
     session
@@ -83,6 +92,7 @@ async fn e2e_register_login_crud() {
             notes: Some("hello world".into()),
             folder_id: None,
             favorite: false,
+            reprompt: false,
         })
         .await
         .expect("create note");
@@ -99,6 +109,7 @@ async fn e2e_register_login_crud() {
                 notes: Some("updated body".into()),
                 folder_id: None,
                 favorite: true,
+                reprompt: false,
             },
         )
         .await

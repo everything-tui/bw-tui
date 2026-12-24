@@ -65,7 +65,9 @@ pub fn build_index(sync: &SyncResponse, user_key: &UserKey) -> Result<VaultIndex
                     create_new_collections: o
                         .permissions
                         .as_ref()
-                        .is_some_and(|p| p.create_new_collections),
+                        .is_some_and(|p| p.create_new_collections)
+                        || o.limit_collection_creation == Some(false),
+                    membership_id: o.organization_user_id.clone(),
                 })
                 .collect::<Vec<_>>()
         })

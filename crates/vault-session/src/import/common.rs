@@ -291,6 +291,7 @@ pub(crate) fn note_draft(
         notes,
         folder_id,
         favorite,
+        reprompt: false,
     }
 }
 

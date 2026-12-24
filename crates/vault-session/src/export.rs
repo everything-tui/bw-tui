@@ -833,6 +833,7 @@ pub fn import_bitwarden_json(json: &str) -> Result<ImportBundle> {
                     notes: item.notes,
                     folder_id,
                     favorite,
+                    reprompt: false,
                 });
             }
             ItemType::Card => {

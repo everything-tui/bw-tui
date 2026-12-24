@@ -9,6 +9,7 @@ use crate::models::*;
 
 mod auth_ext;
 
+mod manage;
 mod org;
 pub use org::is_unsupported_route;
 
@@ -294,18 +295,6 @@ impl VaultClient {
                         raw: v,
                     });
                 }
-                let msg = v
-                    .get("ErrorModel")
-                    .and_then(|e| e.get("Message"))
-                    .and_then(|m| m.as_str())
-                    .or_else(|| v.get("error_description").and_then(|m| m.as_str()))
-                    .or_else(|| v.get("error").and_then(|m| m.as_str()))
-                    .unwrap_or(&body)
-                    .to_string();
-                return Err(ApiError::Api {
-                    status: status.as_u16(),
-                    message: msg,
-                });
             }
             return Err(ApiError::Api {
                 status: status.as_u16(),

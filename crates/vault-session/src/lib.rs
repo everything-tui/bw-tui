@@ -5,6 +5,7 @@ mod browser;
 mod card;
 mod clipboard;
 mod decrypt;
+mod device;
 mod domain_rules;
 mod domains;
 mod error;
@@ -99,8 +100,8 @@ pub use reports::{
     DEFAULT_OLD_PASSWORD_DAYS, HIBP_API_KEY_ENV_VARS,
 };
 pub use secure_storage::{
-    with_refresh_token_store_for_tests, FailingRefreshTokenStore, MemoryRefreshTokenStore,
-    RefreshTokenStore,
+    set_refresh_token_store_for_tests, with_refresh_token_store_for_tests,
+    FailingRefreshTokenStore, MemoryRefreshTokenStore, RefreshTokenStore,
 };
 pub use send::{
     download_received_file, format_file_size, is_send_password_error, parse_send_date,

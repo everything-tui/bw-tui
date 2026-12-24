@@ -157,7 +157,8 @@ fn default_keys(action: Action) -> &'static [&'static str] {
         ToggleHelp => &["?"],
         Quit => &["q"],
         GotoAll | GotoFavorites | GotoLogins | GotoNotes | GotoCards | GotoIdentities
-        | GotoSshKeys | GotoSends | GotoTrash | NewSend | SignOutProfile => &[],
+        | GotoSshKeys | GotoSends | GotoTrash | NewSend | NewCollection | NewOrganization
+        | SignOutProfile => &[],
     }
 }
 

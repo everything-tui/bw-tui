@@ -498,6 +498,7 @@ pub fn delete_profile(root: &Path, file: &mut ProfilesFile, id: &str) -> Result<
     }
     let dir = profile_dir(root, id);
     if dir.exists() {
+        vault_session::Session::clear_persisted_auth(&dir); // also drops the token in the keychain
         fs::remove_dir_all(&dir).map_err(|e| e.to_string())?;
     }
     file.profiles.retain(|p| p.id != id);

@@ -51,6 +51,9 @@ enum Commands {
         /// Print only the token (no shell export line)
         #[arg(long)]
         raw: bool,
+        /// Let `bw-tui mcp` use the vault until it is locked again
+        #[arg(long)]
+        mcp: bool,
     },
     /// Stop the unlock daemon
     Lock,
@@ -75,6 +78,15 @@ enum Commands {
         port: u16,
         #[arg(long, env = "BW_SERVE_TOKEN")]
         token: Option<String>,
+    },
+    /// MCP server on stdin / stdout, for AI apps (see `unlock --mcp`)
+    Mcp {
+        /// Offer no tools that change the vault
+        #[arg(long)]
+        read_only: bool,
+        /// Never return secrets in plain text
+        #[arg(long)]
+        hide_secrets: bool,
     },
     /// Unlock and list vault items
     List {
@@ -114,16 +126,16 @@ enum Commands {
         #[arg(long, default_value = "password")]
         field: String,
     },
-    /// Create an item or folder from JSON / base64 / stdin (`-`)
+    /// Create an item, folder, collection or organization from JSON / base64 / stdin (`-`)
     Create {
-        /// `item` or `folder`
+        /// `item`, `folder`, `collection` (`{"name", "organizationId"}`) or `organization`
         kind: String,
         /// JSON document, base64, or `-` for stdin
         data: Option<String>,
     },
-    /// Edit an item or folder (partial JSON merge for items)
+    /// Edit an item (partial JSON merge), or rename a folder, collection or organization
     Edit {
-        /// `item` or `folder`
+        /// `item`, `folder`, `collection` or `organization`
         kind: String,
         /// Id or name
         id: String,
@@ -179,6 +191,9 @@ enum Commands {
         /// Delete a folder instead of an item
         #[arg(long)]
         folder: bool,
+        /// Delete a collection instead of an item
+        #[arg(long, conflicts_with = "folder")]
+        collection: bool,
     },
     /// Create / list / delete Sends, or print a share link
     Send {
@@ -426,7 +441,22 @@ async fn run() -> Result<()> {
                 .await?
             }
             Commands::Logout => bw_tui::cli_account::cmd_logout(&ctx).await?,
-            Commands::Unlock { raw } => bw_tui::cli_account::cmd_unlock(&ctx, *raw).await?,
+            Commands::Unlock { raw, mcp } => {
+                bw_tui::cli_account::cmd_unlock(&ctx, *raw, *mcp).await?
+            }
+            Commands::Mcp {
+                read_only,
+                hide_secrets,
+            } => {
+                bw_tui::mcp::run(
+                    ctx,
+                    bw_tui::mcp::McpOpts {
+                        read_only: *read_only,
+                        hide_secrets: *hide_secrets,
+                    },
+                )
+                .await?
+            }
             Commands::Lock => bw_tui::cli_account::cmd_lock(&ctx).await?,
             Commands::Config { action, value } => match action.as_deref() {
                 None => bw_tui::cli_account::cmd_config_show(&ctx).await?,
@@ -521,8 +551,11 @@ async fn run() -> Result<()> {
                 query,
                 permanent,
                 folder,
+                collection,
             } => {
-                if *folder {
+                if *collection {
+                    bw_tui::cli::cmd_delete_collection(&ctx, query).await?
+                } else if *folder {
                     bw_tui::cli::cmd_delete_folder(&ctx, query).await?
                 } else {
                     bw_tui::cli::cmd_delete(&ctx, query, *permanent).await?

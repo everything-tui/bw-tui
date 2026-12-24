@@ -11,10 +11,10 @@ use vault_session::{
     app_data_dir, apply_generator_policy, find_reused_passwords, generate_passphrase_opts,
     generate_password_checked, generate_username_catchall, generate_username_plus_address,
     generate_username_word, hibp_password_pwned_count, normalize_server_url,
-    plaintext_token_allowed, profile_dir, CardDraft, DecryptedUri, GeneratorOptions, IdentityDraft,
-    ItemType as SessionItemType, LoginDraft, LoginResult, NoteDraft, OrgCollectionGroup,
-    PassphraseOptions, Session, SessionError, SessionStatus, SshKeyDraft, TimeoutAction,
-    TotpDisplay, VaultHealthReport,
+    plaintext_token_allowed, profile_dir, CardDraft, CollectionChoice, DecryptedUri,
+    GeneratorOptions, IdentityDraft, ItemDraft, ItemType as SessionItemType, LoginDraft,
+    LoginResult, NoteDraft, OrgCollectionGroup, PassphraseOptions, Session, SessionError,
+    SessionStatus, SshKeyDraft, TimeoutAction, TotpDisplay, VaultHealthReport,
 };
 use zeroize::Zeroize;
 
@@ -22,7 +22,9 @@ use crate::config::{load_config_from, AppConfig};
 use crate::folder_tree::nested_folder_entries;
 use crate::keybinds::KeyMap;
 use crate::mock::{sample_folders, sample_items, with_folder_counts};
-use crate::models::{DecryptedItem, FilterKind, FolderView, ItemType, SidebarEntry};
+use crate::models::{
+    CollectionView, DecryptedItem, FilterKind, FolderView, ItemType, OrgView, SidebarEntry,
+};
 use crate::profiles::{
     allocate_profile_id, create_profile, delete_profile, load_registry_from, parse_auto_lock_input,
     parse_clipboard_clear_input, profile_has_auth, set_active, set_lock_on_profile_switch,
@@ -34,6 +36,7 @@ use crate::ui::init_theme;
 
 mod account_tools;
 mod auth_ext;
+mod places;
 pub use account_tools::{
     account_tools_handle_key, tool_fields, AccountToolsState, ToolScreen, TOOL_MENU,
 };
@@ -41,6 +44,7 @@ pub use auth_ext::{
     auth_ext_handle_2fa_key, auth_ext_handle_login_key, auth_ext_handle_wait_key, AuthExtState,
     WaitKind, WaitState,
 };
+pub use places::NameTarget;
 
 /// High-level screen.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +289,10 @@ pub enum DeleteTarget {
         id: String,
         name: String,
     },
+    Collection {
+        id: String,
+        name: String,
+    },
     Send {
         id: String,
         name: String,
@@ -423,9 +431,17 @@ pub enum Overlay {
         /// When true, Enter inserts into an open ItemForm password field.
         insert_to_form: bool,
     },
-    FolderForm {
-        folder_id: Option<String>,
+    /// Name a new or existing folder, collection or organization.
+    NameForm {
+        target: NameTarget,
         name: String,
+    },
+    /// Choose the collections of an organization item.
+    ItemCollections {
+        item_id: String,
+        item_name: String,
+        choices: Vec<CollectionChoice>,
+        cursor: usize,
     },
     ConfirmDelete {
         target: DeleteTarget,
@@ -854,7 +870,8 @@ pub struct App {
     pub items: Vec<DecryptedItem>,
     pub sends: Vec<crate::models::SendView>,
     pub visible_sends: Vec<usize>,
-    pub org_labels: HashMap<String, String>,
+    pub organizations: Vec<OrgView>,
+    pub collections: Vec<CollectionView>,
     pub detail_attachments: Vec<(String, String)>,
     pub sidebar: Vec<SidebarEntry>,
     pub selected_sidebar: usize,
@@ -1048,7 +1065,8 @@ impl App {
             items: Vec::new(),
             sends: Vec::new(),
             visible_sends: Vec::new(),
-            org_labels: HashMap::new(),
+            organizations: Vec::new(),
+            collections: Vec::new(),
             detail_attachments: Vec::new(),
             sidebar: Vec::new(),
             selected_sidebar: 0,
@@ -1157,6 +1175,7 @@ impl App {
 
     fn configure_session_persist(&self, session: &mut Session) {
         session.set_allow_plaintext_token(self.profile_plaintext_token_allowed());
+        session.set_remember(self.remember_login);
         session.set_clipboard_clear_secs(self.clipboard_clear_secs);
     }
 
@@ -1682,9 +1701,7 @@ impl App {
                 // Prefs without a live session: stay on login with prefilled fields.
                 self.set_status("Ready — press ? for help");
             }
-            Err(_) => {
-                self.set_status("Ready — press ? for help");
-            }
+            Err(e) => self.set_sticky_status(format!("Could not restore the last login: {e}")),
         }
     }
 
@@ -2339,6 +2356,7 @@ impl App {
         self.folders = with_folder_counts(folders, &items);
         self.items = items;
         self.using_mock = true;
+        self.load_mock_places();
         self.rebuild_sidebar();
         self.recompute_visible();
         self.selected_sidebar = 0;
@@ -2347,6 +2365,7 @@ impl App {
     }
 
     pub fn reload_from_session(&mut self) {
+        let selected = self.selected_id();
         let Some(session) = self.session.as_ref() else {
             return;
         };
@@ -2371,11 +2390,6 @@ impl App {
             .collect();
         self.folders = folders;
         self.items = items;
-        self.org_labels = session
-            .organizations()
-            .iter()
-            .map(|o| (o.id.clone(), o.name.clone()))
-            .collect();
         self.sends = session
             .sends()
             .iter()
@@ -2397,9 +2411,16 @@ impl App {
                 text_hidden: s.text_hidden,
             })
             .collect();
+        self.load_places();
         self.rebuild_sidebar();
         self.recompute_visible();
-        self.refresh_detail_attachments();
+        if let Some(row) = selected.and_then(|id| {
+            self.visible
+                .iter()
+                .position(|&idx| self.items[idx].id == id)
+        }) {
+            self.selected_item = row;
+        }
         if self.selected_sidebar >= self.sidebar.len() {
             self.selected_sidebar = self.sidebar.len().saturating_sub(1);
         }
@@ -2473,32 +2494,7 @@ impl App {
             count: no_folder,
         });
 
-        if !self.org_labels.is_empty() {
-            for (id, name) in &self.org_labels {
-                let oid = id.clone();
-                let count = active(&|i| i.organization_id.as_deref() == Some(oid.as_str()));
-                if count > 0 {
-                    entries.push(SidebarEntry {
-                        label: format!("Org · {name}"),
-                        kind: FilterKind::Organization(id.clone()),
-                        count,
-                    });
-                }
-            }
-        }
-        if let Some(session) = self.session.as_ref() {
-            for col in session.collections() {
-                let cid = col.id.clone();
-                let count = active(&|i| i.collection_ids.iter().any(|c| c == &cid));
-                if count > 0 {
-                    entries.push(SidebarEntry {
-                        label: format!("Col · {}", col.name),
-                        kind: FilterKind::Collection(col.id.clone()),
-                        count,
-                    });
-                }
-            }
-        }
+        entries.extend(self.place_entries());
         let send_count = self.sends.len();
         entries.push(SidebarEntry {
             label: "Sends".into(),
@@ -2512,10 +2508,10 @@ impl App {
             count: active(&|i| i.deleted),
         });
 
+        // Rows come and go: stay on the same view, not on the same row number.
+        let current = self.current_filter();
+        self.selected_sidebar = entries.iter().position(|e| e.kind == current).unwrap_or(0);
         self.sidebar = entries;
-        if self.selected_sidebar >= self.sidebar.len() {
-            self.selected_sidebar = self.sidebar.len().saturating_sub(1);
-        }
     }
 
     pub fn current_filter(&self) -> FilterKind {
@@ -2830,6 +2826,11 @@ impl App {
     }
 
     fn show_last_synced_status(&mut self) {
+        // Shown once, right after signing in.
+        if let Some(warning) = self.session.as_mut().and_then(|s| s.storage_warning.take()) {
+            self.set_sticky_status(warning);
+            return;
+        }
         self.status = self.vault_idle_status();
         self.status_sticky = true;
         self.status_expires = None;
@@ -3116,7 +3117,16 @@ impl App {
             );
             return;
         }
-        let dest = self.default_new_item_dest(&dests);
+        let dest = match self.default_new_item_dest(&dests) {
+            Some(dest) => dest,
+            None => {
+                self.set_status(format!(
+                    "You can't add items here — saving to {} instead",
+                    dests[0].label
+                ));
+                0
+            }
+        };
         self.overlay = Overlay::NewItemType {
             selected: 0,
             dests,
@@ -3148,15 +3158,7 @@ impl App {
                 }
             }
         }
-        let groups = if self.using_mock {
-            crate::mock::sample_share_targets()
-        } else {
-            self.session
-                .as_ref()
-                .map(|s| s.share_targets())
-                .unwrap_or_default()
-        };
-        for g in groups {
+        for g in self.share_groups() {
             for c in g.collections {
                 out.push(NewItemDestChoice {
                     label: format!("{} / {}", g.organization_name, c.name),
@@ -3187,21 +3189,49 @@ impl App {
     }
 
     /// Preselect the destination matching the sidebar filter (folder / org / collection).
-    fn default_new_item_dest(&self, dests: &[NewItemDestChoice]) -> usize {
+    /// Destination matching the current view; `None` when that view can't take new items.
+    fn default_new_item_dest(&self, dests: &[NewItemDestChoice]) -> Option<usize> {
         let pos = |f: &dyn Fn(&NewItemDest) -> bool| dests.iter().position(|d| f(&d.dest));
         match self.current_filter() {
-            FilterKind::Folder(id) => pos(&|d| {
-                matches!(d, NewItemDest::Personal { folder_id: Some(f) } if *f == id)
-            }),
-            FilterKind::Collection(id) => {
-                pos(&|d| matches!(d, NewItemDest::Collection { collection_id, .. } if *collection_id == id))
+            FilterKind::Folder(id) => {
+                pos(&|d| matches!(d, NewItemDest::Personal { folder_id: Some(f) } if *f == id))
             }
-            FilterKind::Organization(id) => pos(&|d| {
-                matches!(d, NewItemDest::Collection { organization_id, .. } if *organization_id == id)
-            }),
-            _ => None,
+            FilterKind::Collection(id) => pos(
+                &|d| matches!(d, NewItemDest::Collection { collection_id, .. } if *collection_id == id),
+            ),
+            FilterKind::Organization(id) => pos(
+                &|d| matches!(d, NewItemDest::Collection { organization_id, .. } if *organization_id == id),
+            ),
+            _ => Some(0),
         }
-        .unwrap_or(0)
+    }
+
+    /// Folder, favorite flag and organization for a form about to be saved: an edited item stays
+    /// where it is, a new one goes to `new_item_dest`.
+    fn draft_location(
+        &self,
+        editing_id: Option<&str>,
+    ) -> (Option<String>, bool, Option<vault_session::OrgPlacement>) {
+        match editing_id {
+            Some(id) => {
+                let item = self.items.iter().find(|i| i.id == id);
+                (
+                    item.and_then(|i| i.folder_id.clone()),
+                    item.is_some_and(|i| i.favorite),
+                    None,
+                )
+            }
+            None => {
+                let (folder, placement) = self.new_item_placement();
+                (folder, false, placement)
+            }
+        }
+    }
+
+    fn existing_reprompt(&self, editing_id: Option<&str>) -> bool {
+        self.items
+            .iter()
+            .any(|i| Some(i.id.as_str()) == editing_id && i.reprompt)
     }
 
     /// Folder id + org placement for the pending create, from `new_item_dest`.
@@ -3530,28 +3560,39 @@ impl App {
             return;
         }
         let Some(item_ids) = self.share_wizard_item_ids() else {
-            self.set_status("Select personal item(s) to share");
+            // Already shared: choose its collections instead.
+            match self.selected_decrypted().cloned() {
+                Some(item) if item.organization_id.is_some() => self.open_item_collections(&item),
+                _ => self.set_status("Select an item to share"),
+            }
             return;
         };
-        let groups = if self.using_mock {
-            crate::mock::sample_share_targets()
-        } else if let Some(session) = self.session.as_ref() {
-            session.share_targets()
-        } else {
-            self.set_status("Not logged in");
-            return;
-        };
+        let groups = self.share_groups();
         if groups.is_empty() {
-            self.set_status("No organizations with writable collections");
+            self.set_status(if self.organizations.is_empty() {
+                "You have no organization yet — create one from the command palette"
+            } else {
+                "No collection you can add to — create one from the command palette"
+            });
             return;
         }
+        // Nothing to choose with a single organization.
+        let step = if groups.len() == 1 {
+            ShareToOrgStep::PickCollections
+        } else {
+            ShareToOrgStep::PickOrganization
+        };
+        let selected_collections = match writable_share_collections(&groups, 0).as_slice() {
+            [(id, _)] if groups.len() == 1 => HashSet::from([id.clone()]),
+            _ => HashSet::new(),
+        };
         self.overlay = Overlay::ShareToOrg {
             item_ids,
             groups,
             org_index: 0,
-            step: ShareToOrgStep::PickOrganization,
+            step,
             collection_cursor: 0,
-            selected_collections: HashSet::new(),
+            selected_collections,
         };
         self.touch();
     }
@@ -3580,16 +3621,14 @@ impl App {
             for id in &ids {
                 if let Some(item) = self.items.iter_mut().find(|i| i.id == *id) {
                     item.organization_id = Some(org_id.clone());
+                    item.collection_ids = cols.clone();
                 }
             }
-            self.org_labels
-                .insert(org_id, groups[*org_index].organization_name.clone());
             self.selected_ids.clear();
             self.close_overlay();
             self.rebuild_sidebar();
             self.recompute_visible();
-            self.set_status(format!("Shared {n} item(s) to org (mock)"));
-            self.touch();
+            self.items_shared(&ids);
             return;
         }
         if self.session_is_offline() {
@@ -3607,12 +3646,11 @@ impl App {
             session.bulk_share_to_org(&ids, &org_id, &cols).await
         };
         match result {
-            Ok(count) => {
+            Ok(_) => {
                 self.reload_from_session();
                 self.selected_ids.clear();
                 self.close_overlay();
-                self.set_status(format!("Shared {count} item(s)"));
-                self.touch();
+                self.items_shared(&ids);
             }
             Err(e) => self.set_status(format!("Share failed: {e}")),
         }
@@ -3758,50 +3796,6 @@ impl App {
         }
     }
 
-    pub fn open_delete_folder_confirm(&mut self) {
-        let folder_id = match self.current_filter() {
-            FilterKind::Folder(id) => id,
-            _ => {
-                self.set_status("Select a folder to delete");
-                return;
-            }
-        };
-        let name = self
-            .folders
-            .iter()
-            .find(|f| f.id.as_deref() == Some(folder_id.as_str()))
-            .map(|f| f.name.clone())
-            .unwrap_or_else(|| folder_id.clone());
-        self.overlay = Overlay::ConfirmDelete {
-            target: DeleteTarget::Folder {
-                id: folder_id,
-                name,
-            },
-        };
-        self.touch();
-    }
-
-    pub fn open_rename_folder_form(&mut self) {
-        let folder_id = match self.current_filter() {
-            FilterKind::Folder(id) => id,
-            _ => {
-                self.set_status("Select a folder to rename");
-                return;
-            }
-        };
-        let name = self
-            .folders
-            .iter()
-            .find(|f| f.id.as_deref() == Some(folder_id.as_str()))
-            .map(|f| f.name.clone())
-            .unwrap_or_default();
-        self.overlay = Overlay::FolderForm {
-            folder_id: Some(folder_id),
-            name,
-        };
-        self.touch();
-    }
-
     pub fn in_trash(&self) -> bool {
         matches!(self.current_filter(), FilterKind::Trash)
     }
@@ -3838,14 +3832,6 @@ impl App {
             Err(e) => self.set_status(format!("Restore failed: {e}")),
         }
         self.busy = false;
-    }
-
-    pub fn open_folder_form(&mut self) {
-        self.overlay = Overlay::FolderForm {
-            folder_id: None,
-            name: String::new(),
-        };
-        self.touch();
     }
 
     fn org_generator_policy(&self) -> vault_session::GeneratorPolicy {
@@ -4056,7 +4042,7 @@ impl App {
             })
             .collect();
 
-        let (new_folder_id, new_placement) = self.new_item_placement();
+        let (folder_id, favorite, new_placement) = self.draft_location(editing_id.as_deref());
         let draft = LoginDraft {
             name: name.trim().to_string(),
             username: nonempty(username),
@@ -4064,12 +4050,8 @@ impl App {
             totp: nonempty(totp),
             uris: draft_uris.clone(),
             notes: nonempty(notes),
-            folder_id: if editing_id.is_some() {
-                None
-            } else {
-                new_folder_id
-            },
-            favorite: false,
+            folder_id,
+            favorite,
             reprompt: *reprompt,
         };
         let editing_id = editing_id.clone();
@@ -4085,17 +4067,18 @@ impl App {
                     item.notes = draft.notes.clone();
                     item.reprompt = draft.reprompt;
                 }
-                self.set_status("Login updated (mock)");
+                self.mock_item_saved(&id, false);
             } else {
                 let id = format!("mock-{}", self.items.len() + 1);
                 let mut item = crate::mock::sample_items()
                     .into_iter()
                     .next()
                     .expect("mock samples");
-                item.id = id;
+                item.id = id.clone();
                 item.name = draft.name.clone();
                 item.item_type = ItemType::Login;
-                item.folder_id = None;
+                item.folder_id = draft.folder_id.clone();
+                (item.organization_id, item.collection_ids) = placement_ids(&new_placement);
                 item.favorite = false;
                 item.deleted = false;
                 item.username = draft.username.clone();
@@ -4105,48 +4088,13 @@ impl App {
                 item.notes = draft.notes.clone();
                 item.reprompt = draft.reprompt;
                 self.items.push(item);
-                self.set_status("Login created (mock)");
+                self.mock_item_saved(&id, true);
             }
-            self.folders = with_folder_counts(self.folders.clone(), &self.items);
-            self.rebuild_sidebar();
-            self.recompute_visible();
-            self.close_overlay();
-            self.touch();
             return;
         }
 
-        if self.session_is_offline() {
-            self.set_status("Offline — save requires network");
-            return;
-        }
-
-        let Some(session) = self.session.as_mut() else {
-            self.set_status("Not logged in");
-            return;
-        };
-
-        self.busy = true;
-        let result = if let Some(id) = editing_id {
-            session
-                .update_login(&id, &draft)
-                .await
-                .map(|_| "Login updated".to_string())
-        } else {
-            session
-                .create_login_in(&draft, new_placement.as_ref())
-                .await
-                .map(|_| "Login created".to_string())
-        };
-        match result {
-            Ok(msg) => {
-                self.reload_from_session();
-                self.close_overlay();
-                self.set_status(msg);
-                self.touch();
-            }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
-        }
-        self.busy = false;
+        self.store_item(editing_id, ItemDraft::Login(draft), new_placement)
+            .await;
     }
 
     pub async fn confirm_delete(&mut self) {
@@ -4188,6 +4136,7 @@ impl App {
                 }
                 self.busy = false;
             }
+            DeleteTarget::Collection { id, .. } => self.delete_collection(&id).await,
             DeleteTarget::Item {
                 id,
                 name,
@@ -4355,67 +4304,6 @@ impl App {
         }
     }
 
-    pub async fn save_folder_form(&mut self) {
-        let Overlay::FolderForm { folder_id, name } = &self.overlay else {
-            return;
-        };
-        let name = name.trim().to_string();
-        if name.is_empty() {
-            self.set_status("Folder name is required");
-            return;
-        }
-        let folder_id = folder_id.clone();
-
-        if self.using_mock {
-            if let Some(id) = folder_id {
-                if let Some(f) = self
-                    .folders
-                    .iter_mut()
-                    .find(|f| f.id.as_deref() == Some(id.as_str()))
-                {
-                    f.name = name;
-                }
-                self.close_overlay();
-                self.set_status("Folder renamed (mock)");
-            } else {
-                let id = format!("folder-{}", self.folders.len() + 1);
-                self.folders.push(FolderView {
-                    id: Some(id),
-                    name,
-                    count: 0,
-                });
-                self.rebuild_sidebar();
-                self.close_overlay();
-                self.set_status("Folder created (mock)");
-            }
-            self.touch();
-            return;
-        }
-
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        self.busy = true;
-        let result = if let Some(id) = folder_id {
-            session
-                .rename_folder(&id, &name)
-                .await
-                .map(|_| "Folder renamed")
-        } else {
-            session.create_folder(&name).await.map(|_| "Folder created")
-        };
-        match result {
-            Ok(msg) => {
-                self.reload_from_session();
-                self.close_overlay();
-                self.set_status(msg);
-                self.touch();
-            }
-            Err(e) => self.set_status(format!("Folder save failed: {e}")),
-        }
-        self.busy = false;
-    }
-
     pub async fn save_note_form(&mut self) {
         let Overlay::NoteForm {
             editing_id,
@@ -4430,16 +4318,13 @@ impl App {
             self.set_status("Name is required");
             return;
         }
-        let (new_folder_id, new_placement) = self.new_item_placement();
+        let (folder_id, favorite, new_placement) = self.draft_location(editing_id.as_deref());
         let draft = NoteDraft {
             name: name.trim().to_string(),
             notes: nonempty(notes),
-            folder_id: if editing_id.is_some() {
-                None
-            } else {
-                new_folder_id
-            },
-            favorite: false,
+            folder_id,
+            favorite,
+            reprompt: self.existing_reprompt(editing_id.as_deref()),
         };
         let editing_id = editing_id.clone();
 
@@ -4449,57 +4334,27 @@ impl App {
                     item.name = draft.name.clone();
                     item.notes = draft.notes.clone();
                 }
-                self.set_status("Note updated (mock)");
+                self.mock_item_saved(&id, false);
             } else {
                 let id = format!("mock-note-{}", self.items.len() + 1);
+                let (organization_id, collection_ids) = placement_ids(&new_placement);
                 self.items.push(DecryptedItem {
-                    id,
+                    id: id.clone(),
+                    organization_id,
+                    collection_ids,
+                    folder_id: draft.folder_id.clone(),
                     name: draft.name.clone(),
                     item_type: ItemType::SecureNote,
                     notes: draft.notes.clone(),
                     ..mock_item_shell()
                 });
-                self.set_status("Note created (mock)");
+                self.mock_item_saved(&id, true);
             }
-            self.folders = with_folder_counts(self.folders.clone(), &self.items);
-            self.rebuild_sidebar();
-            self.recompute_visible();
-            self.close_overlay();
-            self.touch();
             return;
         }
 
-        if self.session_is_offline() {
-            self.set_status("Offline — save requires network");
-            return;
-        }
-
-        let Some(session) = self.session.as_mut() else {
-            self.set_status("Not logged in");
-            return;
-        };
-        self.busy = true;
-        let result = if let Some(id) = editing_id {
-            session
-                .update_note(&id, &draft)
-                .await
-                .map(|_| "Note updated".to_string())
-        } else {
-            session
-                .create_note_in(&draft, new_placement.as_ref())
-                .await
-                .map(|_| "Note created".to_string())
-        };
-        match result {
-            Ok(msg) => {
-                self.reload_from_session();
-                self.close_overlay();
-                self.set_status(msg);
-                self.touch();
-            }
-            Err(e) => self.set_status(format!("Save failed: {e}")),
-        }
-        self.busy = false;
+        self.store_item(editing_id, ItemDraft::Note(draft), new_placement)
+            .await;
     }
 
     pub fn apply_generator(&mut self) {
@@ -5495,8 +5350,9 @@ impl App {
             .into_iter()
             .next();
         match session.clone_item(&id).await {
-            Ok(_) => {
+            Ok(new_id) => {
                 self.reload_from_session();
+                self.reveal_item(&new_id);
                 match clone_warn {
                     Some(w) => self.set_sticky_status(format!("Item cloned — {w}")),
                     None => self.set_status("Item cloned"),
@@ -5729,7 +5585,7 @@ impl App {
             self.set_status("Card name is required");
             return;
         }
-        let (new_folder_id, new_placement) = self.new_item_placement();
+        let (folder_id, favorite, new_placement) = self.draft_location(editing_id.as_deref());
         let draft = CardDraft {
             name: name.trim().to_string(),
             cardholder_name: nonempty(cardholder_name),
@@ -5739,12 +5595,8 @@ impl App {
             exp_year: nonempty(exp_year),
             code: nonempty(code),
             notes: nonempty(notes),
-            folder_id: if editing_id.is_some() {
-                None
-            } else {
-                new_folder_id
-            },
-            favorite: false,
+            folder_id,
+            favorite,
             reprompt: *reprompt,
         };
         let editing_id = editing_id.clone();
@@ -5752,34 +5604,8 @@ impl App {
             self.set_status("Card save requires an online session");
             return;
         }
-        if self.session_is_offline() {
-            self.set_status("Offline — save requires network");
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        self.busy = true;
-        let result = if let Some(id) = editing_id {
-            session
-                .update_card(&id, &draft)
-                .await
-                .map(|_| "Card updated".to_string())
-        } else {
-            session
-                .create_card_in(&draft, new_placement.as_ref())
-                .await
-                .map(|_| "Card created".to_string())
-        };
-        match result {
-            Ok(msg) => {
-                self.close_overlay();
-                self.reload_from_session();
-                self.set_status(msg);
-            }
-            Err(e) => self.set_status(format!("Card failed: {e}")),
-        }
-        self.busy = false;
+        self.store_item(editing_id, ItemDraft::Card(draft), new_placement)
+            .await;
     }
 
     pub async fn submit_identity_form(&mut self) {
@@ -5815,7 +5641,7 @@ impl App {
             self.set_status("Identity name is required");
             return;
         }
-        let (new_folder_id, new_placement) = self.new_item_placement();
+        let (folder_id, favorite, new_placement) = self.draft_location(editing_id.as_deref());
         let draft = IdentityDraft {
             name: name.trim().to_string(),
             title: nonempty(title),
@@ -5837,12 +5663,8 @@ impl App {
             passport_number: nonempty(passport),
             license_number: nonempty(license),
             notes: nonempty(notes),
-            folder_id: if editing_id.is_some() {
-                None
-            } else {
-                new_folder_id
-            },
-            favorite: false,
+            folder_id,
+            favorite,
             reprompt: *reprompt,
         };
         let editing_id = editing_id.clone();
@@ -5850,34 +5672,8 @@ impl App {
             self.set_status("Identity save requires an online session");
             return;
         }
-        if self.session_is_offline() {
-            self.set_status("Offline — save requires network");
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        self.busy = true;
-        let result = if let Some(id) = editing_id {
-            session
-                .update_identity(&id, &draft)
-                .await
-                .map(|_| "Identity updated".to_string())
-        } else {
-            session
-                .create_identity_in(&draft, new_placement.as_ref())
-                .await
-                .map(|_| "Identity created".to_string())
-        };
-        match result {
-            Ok(msg) => {
-                self.close_overlay();
-                self.reload_from_session();
-                self.set_status(msg);
-            }
-            Err(e) => self.set_status(format!("Identity failed: {e}")),
-        }
-        self.busy = false;
+        self.store_item(editing_id, ItemDraft::Identity(draft), new_placement)
+            .await;
     }
 
     pub async fn submit_ssh_key_form(&mut self) {
@@ -5897,53 +5693,24 @@ impl App {
             self.set_status("SSH key name is required");
             return;
         }
-        let (new_folder_id, new_placement) = self.new_item_placement();
+        let (folder_id, favorite, new_placement) = self.draft_location(editing_id.as_deref());
         let draft = SshKeyDraft {
             name: name.trim().to_string(),
             private_key: nonempty(private_key),
             public_key: nonempty(public_key),
             fingerprint: nonempty(fingerprint),
             notes: nonempty(notes),
-            folder_id: if editing_id.is_some() {
-                None
-            } else {
-                new_folder_id
-            },
-            favorite: false,
+            folder_id,
+            favorite,
+            reprompt: self.existing_reprompt(editing_id.as_deref()),
         };
         let editing_id = editing_id.clone();
         if self.using_mock {
             self.set_status("SSH key save requires an online session");
             return;
         }
-        if self.session_is_offline() {
-            self.set_status("Offline — save requires network");
-            return;
-        }
-        let Some(session) = self.session.as_mut() else {
-            return;
-        };
-        self.busy = true;
-        let result = if let Some(id) = editing_id {
-            session
-                .update_ssh_key(&id, &draft)
-                .await
-                .map(|_| "SSH key updated".to_string())
-        } else {
-            session
-                .create_ssh_key_in(&draft, new_placement.as_ref())
-                .await
-                .map(|_| "SSH key created".to_string())
-        };
-        match result {
-            Ok(msg) => {
-                self.close_overlay();
-                self.reload_from_session();
-                self.set_status(msg);
-            }
-            Err(e) => self.set_status(format!("SSH key failed: {e}")),
-        }
-        self.busy = false;
+        self.store_item(editing_id, ItemDraft::SshKey(draft), new_placement)
+            .await;
     }
 
     pub async fn download_attachment_at(&mut self, index: usize) {
@@ -6180,6 +5947,13 @@ fn tui_item_for_report(item: &DecryptedItem) -> vault_session::DecryptedItem {
         ssh_fingerprint: item.ssh_fingerprint.clone(),
         passkeys: item.passkeys.clone(),
         has_item_key: item.has_item_key,
+    }
+}
+
+fn placement_ids(placement: &Option<vault_session::OrgPlacement>) -> (Option<String>, Vec<String>) {
+    match placement {
+        Some(p) => (Some(p.organization_id.clone()), p.collection_ids.clone()),
+        None => (None, Vec::new()),
     }
 }
 

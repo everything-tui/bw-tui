@@ -1,5 +1,32 @@
 # Changelog
 
+## [0.3.0] - 2026-12-24
+
+### Added
+
+- **Use your vault from AI apps** such as Claude (see README → AI apps):
+  - Run `bw-tui unlock --mcp`, then add `bw-tui mcp` to your app. It can find, create, update, share and delete items
+  - Passwords stay hidden until the app asks for a specific one. `--hide-secrets` never shows them, and `--read-only` blocks all changes
+  - It can also manage folders, collections and organizations
+- Create an organization from the command palette (`:`), or with `bw-tui create organization`
+- Create, rename and delete collections: select an organization or collection in the sidebar and press `n`, `e` or `d`. The command line can do it too
+- Pressing `O` on an item that is already shared lets you choose its collections
+
+### Modified
+
+- The sidebar shows each organization with its collections below it, including empty ones. Before, a new collection stayed invisible until it had items
+- New items are saved to the folder or collection you are looking at, and the app then jumps to the new item
+- Folders and collections can no longer get a name that is already in use
+- Error messages from the server are now short sentences instead of long technical text
+- On macOS, the first start after an update can ask to read your saved login. Choose "Always Allow"
+
+### Fixed
+
+- "New device logged in" emails no longer arrive every time you start the app and sign in
+- "Remember session" now really keeps you signed in after closing the app. Please sign in once more after this update
+- If your login can't be saved, the app now tells you instead of silently forgetting it
+- Editing an item no longer resets its folder, its favorite mark or its master password re-prompt
+
 ## [0.2.1] - 2026-11-19
 
 ### Modified

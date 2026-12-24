@@ -13,7 +13,8 @@ use vault_crypto::{
 };
 
 use super::{
-    encrypt_card, encrypt_identity, encrypt_login, encrypt_note, encrypt_ssh_key, Session,
+    encrypt_card, encrypt_fields, encrypt_identity, encrypt_login, encrypt_note, encrypt_ssh_key,
+    Session,
 };
 use crate::decrypt::decrypt_cipher;
 use crate::error::{Result, SessionError};
@@ -154,7 +155,11 @@ impl Session {
                 let collections: Vec<_> = self
                     .collection_choices(&o.id)
                     .into_iter()
-                    .filter(|c| c.writable() || o.can_edit_any_collection())
+                    .map(|mut c| {
+                        c.read_only &= !o.can_edit_any_collection();
+                        c
+                    })
+                    .filter(CollectionChoice::writable)
                     .collect();
                 if collections.is_empty() {
                     None
@@ -299,6 +304,29 @@ impl Session {
         Ok(id)
     }
 
+    /// Create an item of any type with its custom fields, in one request.
+    pub async fn create_item(
+        &mut self,
+        draft: &ItemDraft,
+        fields: &[DecryptedField],
+        placement: Option<&OrgPlacement>,
+    ) -> Result<String> {
+        self.create_cipher_generic(draft.item_type(), placement, |k, uid| {
+            let mut req = match draft {
+                ItemDraft::Login(d) => encrypt_login(d, k, uid),
+                ItemDraft::Note(d) => encrypt_note(d, k, uid),
+                ItemDraft::Card(d) => encrypt_card(d, k, uid),
+                ItemDraft::Identity(d) => encrypt_identity(d, k, uid),
+                ItemDraft::SshKey(d) => encrypt_ssh_key(d, k, uid),
+            }?;
+            if !fields.is_empty() {
+                req.fields = Some(encrypt_fields(fields, k)?);
+            }
+            Ok(req)
+        })
+        .await
+    }
+
     /// Create a login, personal (`None`) or in an organization + collections.
     pub async fn create_login_in(
         &mut self,
@@ -424,7 +452,19 @@ impl Session {
             .organization_id
             .clone()
             .ok_or_else(|| SessionError::Other("item does not belong to an organization".into()))?;
-        self.validate_placement(&OrgPlacement::new(org_id, ids.clone()))?;
+        if ids.is_empty() {
+            return Err(SessionError::Other("select at least one collection".into()));
+        }
+        // Collections the item is already in may be read-only; only new ones need write access.
+        let current = raw.collection_ids.clone().unwrap_or_default();
+        let added: Vec<_> = ids
+            .iter()
+            .filter(|c| !current.contains(c))
+            .cloned()
+            .collect();
+        if !added.is_empty() {
+            self.validate_placement(&OrgPlacement::new(org_id, added))?;
+        }
         self.client.update_cipher_collections(id, &ids).await?;
         self.sync().await?;
         Ok(())
@@ -803,6 +843,7 @@ mod tests {
             enabled: true,
             edit_any_collection: false,
             create_new_collections: false,
+            membership_id: None,
         }
     }
 
