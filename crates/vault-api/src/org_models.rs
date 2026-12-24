@@ -228,6 +228,83 @@ pub struct EmergencyAccessView {
     pub ciphers: Vec<crate::models::Cipher>,
 }
 
+/// Body for `POST /organizations`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateOrganizationRequest {
+    pub name: String,
+    pub billing_email: String,
+    /// Name of the first collection, encrypted with the organization key.
+    pub collection_name: String,
+    /// Organization key, encrypted with the creator's public key.
+    pub key: String,
+    pub keys: OrganizationKeys,
+    /// 0 = free.
+    pub plan_type: u8,
+}
+
+/// RSA key pair of an organization; the private half is encrypted with the organization key.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationKeys {
+    pub public_key: String,
+    pub encrypted_private_key: String,
+}
+
+/// The parts of an organization needed to rename it.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationDetails {
+    pub id: String,
+    #[serde(default)]
+    pub billing_email: Option<String>,
+}
+
+/// Body for `PUT /organizations/{id}`.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OrganizationUpdateRequest {
+    pub name: String,
+    pub billing_email: Option<String>,
+}
+
+/// Access one member or group has to a collection.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionAccess {
+    /// Membership (organization user) or group id.
+    pub id: String,
+    #[serde(default)]
+    pub read_only: bool,
+    #[serde(default)]
+    pub hide_passwords: bool,
+    #[serde(default)]
+    pub manage: bool,
+}
+
+/// Body for creating or updating a collection.
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionRequest {
+    pub name: String,
+    pub external_id: Option<String>,
+    pub groups: Vec<CollectionAccess>,
+    pub users: Vec<CollectionAccess>,
+}
+
+/// A collection with its access lists.
+///
+/// The lists have no defaults on purpose: saving a collection replaces them, so a response
+/// without them must fail instead of silently removing everyone's access.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CollectionDetails {
+    #[serde(default)]
+    pub external_id: Option<String>,
+    pub groups: Vec<CollectionAccess>,
+    pub users: Vec<CollectionAccess>,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -5,8 +5,8 @@ use crossterm::event::{Event, KeyCode, KeyEvent, KeyModifiers};
 use crate::action::{Action, GOTO_TARGETS};
 use crate::app::{
     writable_share_collections, App, CardField, ChangePasswordField, ClipboardKind, EditField,
-    FocusPane, FormUriLine, IdentityField, LoginAuthMode, LoginField, NewItemDest, NoteField,
-    Overlay, PendingAction, PinSetupField, ProfileEditField, ProfileManagerMode, Screen,
+    FocusPane, FormUriLine, IdentityField, LoginAuthMode, LoginField, NameTarget, NewItemDest,
+    NoteField, Overlay, PendingAction, PinSetupField, ProfileEditField, ProfileManagerMode, Screen,
     ShareToOrgStep, SshKeyField,
 };
 use crate::keybinds::KeyContext;
@@ -458,13 +458,13 @@ pub async fn dispatch(app: &mut App, action: Action, panes: Panes, quit_armed: b
         Action::CopySequence => app.copy_sequence_step(),
 
         // --- Item (New / Edit / Delete act on whatever is focused) ---
-        Action::New if folders_focused => app.open_folder_form(),
+        Action::New if folders_focused => app.open_new_place(),
         Action::New if sends => app.open_send_form(),
         Action::New => app.open_new_item_picker(),
-        Action::Edit if folders_focused => app.open_rename_folder_form(),
+        Action::Edit if folders_focused => app.open_rename_place(),
         Action::Edit if sends => app.open_edit_send(),
         Action::Edit => app.open_edit_item(),
-        Action::Delete if folders_focused => app.open_delete_folder_confirm(),
+        Action::Delete if folders_focused => app.open_delete_place(),
         Action::Delete if sends => app.open_delete_send_confirm(),
         Action::Delete => app.open_delete_confirm(),
         Action::ToggleFavorite => {
@@ -518,6 +518,8 @@ pub async fn dispatch(app: &mut App, action: Action, panes: Panes, quit_armed: b
         }
         Action::AccountSettings => app.open_account_settings(),
         Action::NewFolder => app.open_folder_form(),
+        Action::NewCollection => app.open_new_collection(),
+        Action::NewOrganization => app.open_new_organization(),
         Action::Sync => {
             if !app.busy {
                 app.sync_vault().await;
@@ -596,7 +598,8 @@ async fn handle_overlay(app: &mut App, key: KeyEvent) -> bool {
         Overlay::NewItemType { .. } => handle_new_item_type(app, key),
         Overlay::NewItemDestSearch { .. } => handle_new_item_dest_search(app, key),
         Overlay::Generator { .. } => handle_generator(app, key),
-        Overlay::FolderForm { .. } => handle_folder_form(app, key).await,
+        Overlay::NameForm { .. } => handle_name_form(app, key).await,
+        Overlay::ItemCollections { .. } => handle_item_collections(app, key).await,
         Overlay::ConfirmDelete { .. } => handle_confirm_delete(app, key).await,
         Overlay::Reprompt { .. } => handle_reprompt(app, key),
         Overlay::ProfileManager { .. } => handle_profile_manager(app, key).await,
@@ -1847,7 +1850,7 @@ fn handle_generator(app: &mut App, key: KeyEvent) -> bool {
     false
 }
 
-async fn handle_folder_form(app: &mut App, key: KeyEvent) -> bool {
+async fn handle_name_form(app: &mut App, key: KeyEvent) -> bool {
     match key.code {
         KeyCode::Esc => {
             app.close_overlay();
@@ -1855,24 +1858,68 @@ async fn handle_folder_form(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Enter => {
             if !app.busy {
-                app.save_folder_form().await;
+                app.save_name_form().await;
+            }
+            false
+        }
+        KeyCode::Left | KeyCode::Right => {
+            if let Overlay::NameForm {
+                target: NameTarget::NewCollection { orgs, selected },
+                ..
+            } = &mut app.overlay
+            {
+                let step = if key.code == KeyCode::Right {
+                    1
+                } else {
+                    orgs.len() - 1
+                };
+                *selected = (*selected + step) % orgs.len();
             }
             false
         }
         KeyCode::Backspace | KeyCode::Delete => {
-            if let Overlay::FolderForm { name, .. } = &mut app.overlay {
+            if let Overlay::NameForm { name, .. } = &mut app.overlay {
                 name.pop();
             }
             false
         }
         KeyCode::Char(c) if is_typing(&key) => {
-            if let Overlay::FolderForm { name, .. } = &mut app.overlay {
+            if let Overlay::NameForm { name, .. } = &mut app.overlay {
                 push_char(name, c);
             }
             false
         }
         _ => false,
     }
+}
+
+async fn handle_item_collections(app: &mut App, key: KeyEvent) -> bool {
+    let Overlay::ItemCollections {
+        choices, cursor, ..
+    } = &mut app.overlay
+    else {
+        return false;
+    };
+    match key.code {
+        KeyCode::Esc => app.close_overlay(),
+        KeyCode::Enter if !app.busy => app.save_item_collections().await,
+        KeyCode::Down | KeyCode::Tab | KeyCode::Char('j') => {
+            *cursor = (*cursor + 1) % choices.len();
+        }
+        KeyCode::Up | KeyCode::BackTab | KeyCode::Char('k') => {
+            *cursor = (*cursor + choices.len() - 1) % choices.len();
+        }
+        KeyCode::Char(' ') => {
+            let choice = &mut choices[*cursor];
+            if choice.writable() {
+                choice.selected = !choice.selected;
+            } else {
+                app.set_status("You can only view this collection");
+            }
+        }
+        _ => {}
+    }
+    false
 }
 
 async fn handle_confirm_delete(app: &mut App, key: KeyEvent) -> bool {
@@ -2562,7 +2609,7 @@ async fn handle_share_to_org(app: &mut App, key: KeyEvent) -> bool {
 
     match key.code {
         KeyCode::Esc => {
-            if step == ShareToOrgStep::PickCollections {
+            if step == ShareToOrgStep::PickCollections && org_len > 1 {
                 if let Overlay::ShareToOrg {
                     step,
                     collection_cursor,

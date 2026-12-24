@@ -7,7 +7,7 @@ use ratatui::widgets::{Paragraph, Wrap};
 use ratatui::Frame;
 
 use crate::app::{
-    uri_match_label, App, DeleteTarget, EditField, NoteField, Overlay, ShareToOrgStep,
+    uri_match_label, App, DeleteTarget, EditField, NameTarget, NoteField, Overlay, ShareToOrgStep,
 };
 use crate::ui::chrome;
 use crate::ui::form::{draw_form_field, draw_form_field_with_hint};
@@ -24,7 +24,8 @@ pub fn draw_overlay(frame: &mut Frame, app: &App) {
         Overlay::NewItemType { .. } => draw_new_item_type(frame, app),
         Overlay::NewItemDestSearch { .. } => draw_new_item_dest_search(frame, app),
         Overlay::Generator { .. } => draw_generator(frame, app),
-        Overlay::FolderForm { .. } => draw_folder_form(frame, app),
+        Overlay::NameForm { .. } => draw_name_form(frame, app),
+        Overlay::ItemCollections { .. } => draw_item_collections(frame, app),
         Overlay::ConfirmDelete { .. } => draw_confirm_delete(frame, app),
         Overlay::Reprompt { .. } => draw_reprompt(frame, app),
         Overlay::ProfileManager { .. } => super::profiles::draw_profile_manager(frame, app),
@@ -690,22 +691,79 @@ fn draw_generator(frame: &mut Frame, app: &App) {
     );
 }
 
-fn draw_folder_form(frame: &mut Frame, app: &App) {
-    let Overlay::FolderForm { folder_id, name } = &app.overlay else {
+fn draw_name_form(frame: &mut Frame, app: &App) {
+    let Overlay::NameForm { target, name } = &app.overlay else {
         return;
     };
-
-    let area = frame.area();
-    let popup = center_fixed(48, 8, area);
-
-    let title = if folder_id.is_some() {
-        " Rename folder "
-    } else {
-        " New folder "
+    let t = crate::ui::theme::theme();
+    let org = match target {
+        NameTarget::NewCollection { orgs, selected } => Some((&orgs[*selected].name, orgs.len())),
+        _ => None,
     };
-    let inner = chrome::modal(frame, popup, title, " Enter save · Esc cancel ");
-
+    let hints = match org {
+        Some((_, n)) if n > 1 => "←→ organization · Enter save · Esc cancel",
+        _ => "Enter save · Esc cancel",
+    };
+    let note = match target {
+        NameTarget::NewOrganization => Some("Share items with other people".to_string()),
+        _ => org.map(|(name, _)| format!("in {name}")),
+    };
+    let popup = center_fixed(52, 8 + u16::from(note.is_some()), frame.area());
+    let inner = chrome::modal(frame, popup, target.title(), hints);
     draw_form_field(frame, inner, "Name", name, true, false);
+    if let Some(note) = note {
+        let y = inner.y + 3;
+        if y < inner.bottom() {
+            frame.render_widget(
+                Paragraph::new(Span::styled(note, Style::default().fg(t.muted))),
+                Rect::new(inner.x, y, inner.width, 1),
+            );
+        }
+    }
+}
+
+fn draw_item_collections(frame: &mut Frame, app: &App) {
+    let Overlay::ItemCollections {
+        item_name,
+        choices,
+        cursor,
+        ..
+    } = &app.overlay
+    else {
+        return;
+    };
+    let popup = center_fixed(52, (choices.len() + 5).clamp(8, 22) as u16, frame.area());
+    let inner = chrome::modal(
+        frame,
+        popup,
+        format!("Collections · {item_name}"),
+        "Space toggle · Enter save · Esc cancel",
+    );
+    let height = (inner.height as usize).max(1);
+    let lines: Vec<Line> = choices
+        .iter()
+        .enumerate()
+        .skip((cursor + 1).saturating_sub(height))
+        .take(height)
+        .map(|(i, c)| {
+            let (marker, style) = if i == *cursor {
+                (
+                    "› ",
+                    Style::default()
+                        .fg(pal::accent())
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                ("  ", Style::default().fg(pal::text()))
+            };
+            let note = if c.writable() { "" } else { " (view only)" };
+            Line::from(Span::styled(
+                format!("{marker}{} {}{note}", chrome::check(c.selected), c.name),
+                style,
+            ))
+        })
+        .collect();
+    frame.render_widget(Paragraph::new(lines), inner);
 }
 
 fn draw_confirm_delete(frame: &mut Frame, app: &App) {
@@ -725,6 +783,10 @@ fn draw_confirm_delete(frame: &mut Frame, app: &App) {
         DeleteTarget::Folder { name, .. } => {
             (" Delete folder ", format!("Delete folder \"{name}\"?"))
         }
+        DeleteTarget::Collection { name, .. } => (
+            " Delete collection ",
+            format!("Delete collection \"{name}\"? Its items stay in the organization."),
+        ),
         DeleteTarget::Send { name, .. } => (" Delete send ", format!("Delete send \"{name}\"?")),
         DeleteTarget::Attachment { name, .. } => (
             " Delete attachment ",

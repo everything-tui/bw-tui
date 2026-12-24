@@ -191,14 +191,6 @@ fn sidebar_group(kind: &FilterKind) -> &'static str {
     }
 }
 
-/// Labels carry `Org · ` / `Col · ` prefixes; the section header says that already.
-fn sidebar_label(label: &str) -> &str {
-    label
-        .strip_prefix("Org · ")
-        .or_else(|| label.strip_prefix("Col · "))
-        .unwrap_or(label)
-}
-
 fn draw_folders(frame: &mut Frame, area: Rect, app: &App, hit: &mut HitMap) {
     let t = theme();
     let bg = t.mantle;
@@ -269,7 +261,7 @@ fn draw_folders(frame: &mut Frame, area: Rect, app: &App, hit: &mut HitMap) {
                 hit.sidebar_rows.push((y, *i));
                 let selected = *i == app.selected_sidebar;
                 let (glyph, glyph_color) = filter_glyph(&entry.kind);
-                let label = sidebar_label(&entry.label);
+                let label = &entry.label;
                 let count = if entry.count > 0 {
                     entry.count.to_string()
                 } else {
@@ -699,11 +691,18 @@ fn draw_detail(frame: &mut Frame, area: Rect, app: &App) {
     }
     if let Some(org) = item
         .organization_id
-        .as_ref()
-        .and_then(|id| app.org_labels.get(id))
+        .as_deref()
+        .and_then(|id| app.organization_name(id))
     {
         meta.push(dot());
-        meta.push(Span::styled(org.clone(), Style::new().fg(t.accent)));
+        meta.push(Span::styled(org.to_string(), Style::new().fg(t.accent)));
+        let collections = app.collection_names(item).join(", ");
+        if !collections.is_empty() {
+            meta.push(Span::styled(
+                format!(" / {collections}"),
+                Style::new().fg(t.subtext),
+            ));
+        }
     }
     let mut title = vec![Span::styled(
         truncate(&item.name, (width as usize).saturating_sub(3)),

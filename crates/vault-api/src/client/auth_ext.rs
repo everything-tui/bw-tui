@@ -22,18 +22,6 @@ pub(super) fn token_error(status: u16, body: &str) -> ApiError {
                 raw: v,
             };
         }
-        let msg = v
-            .get("ErrorModel")
-            .and_then(|e| e.get("Message"))
-            .and_then(|m| m.as_str())
-            .or_else(|| v.get("error_description").and_then(|m| m.as_str()))
-            .or_else(|| v.get("error").and_then(|m| m.as_str()))
-            .unwrap_or(body)
-            .to_string();
-        return ApiError::Api {
-            status,
-            message: msg,
-        };
     }
     ApiError::Api {
         status,

@@ -154,6 +154,8 @@ pub enum Action {
     DomainRules,
     AccountSettings,
     NewFolder,
+    NewCollection,
+    NewOrganization,
     Sync,
     Lock,
     OpenProfileManager,
@@ -232,6 +234,8 @@ impl Action {
             DomainRules,
             AccountSettings,
             NewFolder,
+            NewCollection,
+            NewOrganization,
             Sync,
             Lock,
             OpenProfileManager,
@@ -279,15 +283,15 @@ impl Action {
             CopySshPublic => "Copy SSH public key",
             CopySshPrivate => "Copy SSH private key",
             CopySequence => "Copy sequence: username → password → TOTP",
-            New => "New item (folder in Folders pane)",
-            Edit => "Edit item (rename in Folders pane)",
-            Delete => "Delete item (folder in Folders pane)",
+            New => "New item (sidebar: folder or collection)",
+            Edit => "Edit item (sidebar: rename)",
+            Delete => "Delete item (sidebar: folder or collection)",
             ToggleFavorite => "Toggle favorite",
             ToggleReveal => "Reveal secrets (15s)",
             ToggleMark => "Mark item for bulk delete / share",
             CloneItem => "Clone item",
             MoveToFolder => "Move to folder",
-            ShareToOrg => "Share to organization",
+            ShareToOrg => "Share to organization / change collections",
             UndoDelete => "Undo last delete",
             EditNotesExternal => "Edit notes in $EDITOR",
             EditCustomFields => "Edit custom fields",
@@ -309,6 +313,8 @@ impl Action {
             DomainRules => "Domain rules",
             AccountSettings => "Account settings",
             NewFolder => "New folder",
+            NewCollection => "New collection",
+            NewOrganization => "New organization",
             Sync => "Sync vault",
             Lock => "Lock vault",
             OpenProfileManager => "Profile manager",
@@ -336,8 +342,8 @@ impl Action {
             | AutoTypeTotp | CycleSort | Restore | EmptyTrash => Group::Item,
             NewSend | CopySendLink | ReceiveSend => Group::Sends,
             OpenGenerator | ChangeTheme | OpenHealthReport | DomainRules | AccountSettings
-            | NewFolder | Sync | Lock | OpenProfileManager | SignOutProfile
-            | OpenCommandPalette | ToggleHelp | Quit => Group::App,
+            | NewFolder | NewCollection | NewOrganization | Sync | Lock | OpenProfileManager
+            | SignOutProfile | OpenCommandPalette | ToggleHelp | Quit => Group::App,
         }
     }
 

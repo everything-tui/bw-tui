@@ -9,6 +9,7 @@ use crate::models::*;
 
 mod auth_ext;
 
+mod manage;
 mod org;
 pub use org::is_unsupported_route;
 
@@ -102,35 +103,6 @@ pub fn is_insecure_http(url: &str) -> bool {
         }
         Some(url::Host::Ipv4(ip)) => !ip.is_loopback(),
         Some(url::Host::Ipv6(ip)) => !ip.is_loopback(),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_bare_host_to_https() {
-        assert_eq!(
-            normalize_server_url("vault.example.com").unwrap(),
-            "https://vault.example.com"
-        );
-    }
-
-    #[test]
-    fn keeps_http_and_strips_slash() {
-        assert_eq!(
-            normalize_server_url("http://127.0.0.1:8080/").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn insecure_http_flags_remote_only() {
-        assert!(is_insecure_http("http://vault.example.com"));
-        assert!(!is_insecure_http("https://vault.example.com"));
-        assert!(!is_insecure_http("http://127.0.0.1:8080"));
-        assert!(!is_insecure_http("http://localhost:8080"));
     }
 }
 
@@ -294,18 +266,6 @@ impl VaultClient {
                         raw: v,
                     });
                 }
-                let msg = v
-                    .get("ErrorModel")
-                    .and_then(|e| e.get("Message"))
-                    .and_then(|m| m.as_str())
-                    .or_else(|| v.get("error_description").and_then(|m| m.as_str()))
-                    .or_else(|| v.get("error").and_then(|m| m.as_str()))
-                    .unwrap_or(&body)
-                    .to_string();
-                return Err(ApiError::Api {
-                    status: status.as_u16(),
-                    message: msg,
-                });
             }
             return Err(ApiError::Api {
                 status: status.as_u16(),
@@ -956,4 +916,33 @@ fn extract_2fa_providers(v: &serde_json::Value) -> Vec<u8> {
         return obj.keys().filter_map(|k| k.parse::<u8>().ok()).collect();
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_bare_host_to_https() {
+        assert_eq!(
+            normalize_server_url("vault.example.com").unwrap(),
+            "https://vault.example.com"
+        );
+    }
+
+    #[test]
+    fn keeps_http_and_strips_slash() {
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+    }
+
+    #[test]
+    fn insecure_http_flags_remote_only() {
+        assert!(is_insecure_http("http://vault.example.com"));
+        assert!(!is_insecure_http("https://vault.example.com"));
+        assert!(!is_insecure_http("http://127.0.0.1:8080"));
+        assert!(!is_insecure_http("http://localhost:8080"));
+    }
 }

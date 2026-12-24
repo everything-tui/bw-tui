@@ -14,6 +14,7 @@ pub mod events;
 pub mod folder_tree;
 pub mod keybinds;
 pub mod keymap;
+pub mod mcp;
 pub mod mock;
 pub mod models;
 pub mod osc52;

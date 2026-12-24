@@ -22,7 +22,9 @@ fn prompt_line(prompt: &str) -> Result<String> {
 }
 
 /// `unlock`: start the per-profile daemon and print a `BW_SESSION` token.
-pub async fn cmd_unlock(ctx: &CliCtx, raw: bool) -> Result<()> {
+///
+/// With `mcp`, `bw-tui mcp` may use the unlocked vault too, until it is locked again.
+pub async fn cmd_unlock(ctx: &CliCtx, raw: bool, mcp: bool) -> Result<()> {
     if agent::is_running(&ctx.profile_id).await {
         bail!(
             "profile `{}` is already unlocked — run `lock` first (the session token is only \
@@ -32,6 +34,13 @@ pub async fn cmd_unlock(ctx: &CliCtx, raw: bool) -> Result<()> {
     }
     let password = read_password()?;
     let token = agent::spawn_unlocked(&ctx.profile_id, &password).await?;
+    if mcp {
+        if let Err(e) = agent::write_mcp_token(&ctx.profile_id, &token) {
+            let _ = agent::lock(&ctx.profile_id).await;
+            return Err(e);
+        }
+        eprintln!("AI apps connected through `bw-tui mcp` can use this vault until it is locked.");
+    }
     if raw {
         println!("{token}");
     } else if ctx.json {
@@ -159,6 +168,15 @@ pub async fn cmd_login(ctx: &CliCtx, opts: LoginOpts) -> Result<()> {
     }
 
     session.lock();
+    if !profile_has_auth(&ctx.root, &ctx.profile_id) {
+        bail!(
+            "{}",
+            session
+                .storage_warning
+                .as_deref()
+                .unwrap_or("the login could not be saved")
+        );
+    }
 
     let mut registry = crate::profiles::load_registry_from(&ctx.root);
     update_profile_credentials(&ctx.root, &mut registry, &ctx.profile_id, &server, &email)

@@ -8,7 +8,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.1"
+version = "0.3.0"
 edition = "2021"
 license = "MIT"
 authors = ["everything-tui contributors"]
@@ -74,7 +74,9 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 hex = "0.4"
 sha1 = "0.11"
 percent-encoding = "2"
-keyring = "3"
+# Without a store per platform keyring silently uses a mock that forgets everything on exit.
+# async-io, not tokio: blocking calls on tokio's own runtime would deadlock.
+keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 qrcode = { version = "0.14", default-features = false }
 ssh-key = { version = "0.6", default-features = false, features = ["std", "ed25519", "rand_core"] }
 zxcvbn = "3"

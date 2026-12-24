@@ -257,11 +257,21 @@ pub struct DecryptedOrganization {
     pub enabled: bool,
     /// Custom-role permission: may edit any collection in the org.
     pub edit_any_collection: bool,
-    /// Custom-role permission: may create collections.
+    /// May create collections without being an admin (custom role or organization setting).
     pub create_new_collections: bool,
+    /// Id of this account's membership in the organization.
+    pub membership_id: Option<String>,
 }
 
 impl DecryptedOrganization {
+    pub fn is_owner(&self) -> bool {
+        self.org_type == Some(0)
+    }
+
+    pub fn can_create_collections(&self) -> bool {
+        self.is_usable() && (self.is_admin() || self.create_new_collections)
+    }
+
     /// Owner or admin.
     pub fn is_admin(&self) -> bool {
         matches!(self.org_type, Some(0) | Some(1))
@@ -421,6 +431,7 @@ pub struct NoteDraft {
     pub notes: Option<String>,
     pub folder_id: Option<String>,
     pub favorite: bool,
+    pub reprompt: bool,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -474,4 +485,28 @@ pub struct SshKeyDraft {
     pub notes: Option<String>,
     pub folder_id: Option<String>,
     pub favorite: bool,
+    pub reprompt: bool,
+}
+
+/// Content of a new or edited item of any type.
+#[derive(Debug, Clone)]
+#[allow(clippy::large_enum_variant)]
+pub enum ItemDraft {
+    Login(LoginDraft),
+    Note(NoteDraft),
+    Card(CardDraft),
+    Identity(IdentityDraft),
+    SshKey(SshKeyDraft),
+}
+
+impl ItemDraft {
+    pub fn item_type(&self) -> ItemType {
+        match self {
+            Self::Login(_) => ItemType::Login,
+            Self::Note(_) => ItemType::SecureNote,
+            Self::Card(_) => ItemType::Card,
+            Self::Identity(_) => ItemType::Identity,
+            Self::SshKey(_) => ItemType::SshKey,
+        }
+    }
 }

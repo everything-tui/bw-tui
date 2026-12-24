@@ -32,6 +32,7 @@ for [Vaultwarden](https://github.com/dani-garcia/vaultwarden) and Bitwarden-comp
 | 👥 **Profiles** | Several accounts and servers side by side, each with its own auto-lock. |
 | 🎨 **Looks the part** | Layered UI, 12 themes with live preview, full color overrides. |
 | 🧰 **Scripts too** | A `bw`-style CLI, a background agent, an SSH agent and git / askpass helpers. |
+| 🤖 **AI apps** | An MCP server lets Claude and other AI apps find, create and update items. |
 | 📴 **Works offline** | An encrypted cache lets you unlock and copy without a network. |
 
 ## Install
@@ -235,6 +236,21 @@ Older installs with a flat `login.json` / `auth.json` are migrated once into pro
 
 </details>
 
+## Folders, collections & organizations
+
+The sidebar shows your folders, and each organization with its collections below it. Focus it with <kbd>h</kbd>, then:
+
+| Key | On a folder | On an organization or collection |
+| --- | --- | --- |
+| <kbd>n</kbd> | New folder | New collection in that organization |
+| <kbd>e</kbd> | Rename | Rename |
+| <kbd>d</kbd> | Delete (its items stay) | Delete the collection (its items stay in the organization) |
+
+- **New organization**: press <kbd>:</kbd> and choose *New organization*. It starts with one collection.
+- **New items** are saved to the place you are looking at. Change that with <kbd>←</kbd> <kbd>→</kbd> under *Save to*. After saving, the app jumps to the new item.
+- **Sharing**: <kbd>O</kbd> moves your own item into an organization. On an item that is already shared, <kbd>O</kbd> chooses its collections.
+- Only owners can rename an organization. Deleting one, inviting people and setting roles is done in the web vault.
+
 ## Keyboard
 
 The vault browser follows a few rules so keys are guessable:
@@ -274,9 +290,9 @@ The ones you'll use every day:
 | `c` `y` `t` `u` `o` | Copy password / username / TOTP / URI / notes |
 | `m` `v` `x` · `p` `b` · `1`–`9` | Copy card number / CVC / expiry · SSH public / private key · custom field |
 | `S` | Copy sequence: username → password → TOTP |
-| `n` `e` `d` | New / edit / delete (folder when the Folders pane is focused, Send in the Sends view) |
+| `n` `e` `d` | New / edit / delete (folder or collection when the sidebar is focused, Send in the Sends view) |
 | `f` `r` `Space` | Favorite / reveal secrets (15s) / mark for bulk delete or share |
-| `C` `M` `O` | Clone / move to folder / share to organization |
+| `C` `M` `O` | Clone / move to folder / share to organization, or choose the collections of a shared item |
 | `U` | Undo last delete |
 | `E` `F` `V` `A` `H` `Q` | Notes in `$EDITOR` / custom fields / attachments / upload attachment / password history / QR code |
 | `a` `T` | Auto-type login / TOTP into the focused window |
@@ -392,6 +408,11 @@ bw-tui edit item Site '{"login":{"password":"new"}}'
 bw-tui restore "Old item"
 bw-tui move "Site" "Work"
 bw-tui share "Site" "My Org" --collection "Shared"
+bw-tui create folder 'Work'
+bw-tui create organization 'Family'
+bw-tui create collection '{"name":"Streaming","organizationId":"Family"}'   # id or name
+bw-tui edit collection Streaming 'TV'
+bw-tui delete --collection 'TV'
 bw-tui totp "GitHub"
 bw-tui generate --length 24
 bw-tui generate --apply-org-policy   # unlock + clamp to org generator policy
@@ -435,10 +456,44 @@ Real-time SignalR/WebSocket push (`/notifications/hub`, MessagePack framing) is 
 
 </details>
 
+## AI apps (MCP server)
+
+`bw-tui mcp` lets AI apps such as Claude work with your vault: find, create, update, share, delete and restore items, and manage folders, collections and organizations.
+
+1. Unlock the vault for AI apps (macOS / Linux). It stays available until you run `bw-tui lock`:
+
+   ```bash
+   bw-tui unlock --mcp
+   ```
+
+2. Add the server to your AI app. Claude Code:
+
+   ```bash
+   claude mcp add bw-tui -- bw-tui mcp
+   ```
+
+   Claude Desktop, Cursor and others:
+
+   ```json
+   { "mcpServers": { "bw-tui": { "command": "bw-tui", "args": ["mcp"] } } }
+   ```
+
+What the AI app can see:
+
+- Secrets show as `[hidden]`. It has to ask for each one with the `reveal_secret` tool, and what it reveals is sent to the AI provider. `--hide-secrets` removes that tool.
+- `--read-only` removes every tool that changes the vault.
+- Items that ask for your master password again cannot be revealed, changed, shared or deleted forever.
+- Deleted items go to the trash unless the app explicitly asks for a permanent delete.
+
+Use another profile with `"args": ["--profile", "work", "mcp"]`. On Windows, which has no background agent, set `BW_PASSWORD` in the server's `env` instead. That stores your master password in the AI app's settings file.
+
 ## Security notes
 
 - Master passwords and decrypted secrets stay in process memory only for the session; quit the app when finished.
 - “Remember” stores the profile’s server URL and email in `profiles.json`, plus auth metadata in `profiles/<id>/auth.json`. The refresh token is stored in the **OS secure store** (macOS Keychain / Windows Credential Manager / Linux Secret Service) when available, with a plaintext disk fallback if secure storage fails—same model as the official Bitwarden desktop client. The master password is never written to disk.
+- On macOS, the first start after an update can ask whether bw-tui may read its saved login from the keychain. Choose **Always Allow**.
+- Each installation keeps a random device ID in `device_id`, also after signing out. Without it, every login would count as a new device and trigger an email.
+- `bw-tui unlock --mcp` writes an access token only your user account can read. It is deleted when the vault is locked.
 - After a successful sync, the encrypted vault payload is cached in `profiles/<id>/vault.cache` (ciphertext only; encrypted with your UserKey). On later unlocks without network, the app can decrypt that last synced state with your master password. Offline mode is **read-only** (browse/copy); create/edit/delete/favorite require connectivity. Sign-out deletes the cache.
 - Prefer HTTPS and a trusted Vaultwarden instance in production. The Docker Compose stack is **dev/test only** (`SIGNUPS_ALLOWED=true`, fixed `ADMIN_TOKEN`).
 - Never commit `.env`, admin tokens, or vault data volumes.
@@ -507,13 +562,12 @@ Versions stay on `0.x.y`: a fix-only batch bumps the patch, anything with new or
 
 **Branches**
 
-- `main`: day-to-day work. Every PR runs the `Validate Version` check above.
-- `publish`: release branch. A PR into `publish` also fails if the version already has a release or isn't newer than the latest one.
+`publish` is the only permanent branch, and every push to it can release. Work on a short-lived branch and open a PR into `publish`. The PR runs the `Validate Version` check above, and also fails if the version already has a release or isn't newer than the latest one.
 
 **Cutting a release**
 
 1. Make sure the top CHANGELOG entry and `Cargo.toml` have the new version (`scripts/version.sh check`).
-2. Open a PR from `main` into `publish` and merge it.
+2. Open a PR into `publish` and merge it.
 3. `Create Release` runs on the push to `publish`, validates the version and starts `Release` with tag `vX.Y.Z`. If that version is already released, it does nothing.
 4. `Release` (cargo-dist) builds all 8 targets, creates the tag and the GitHub Release with archives, checksums and installers, and pushes the Homebrew formula.
 5. `Release notes` then rewrites the release page:

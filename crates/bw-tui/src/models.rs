@@ -446,6 +446,27 @@ impl FilterKind {
     }
 }
 
+/// Organization as listed in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgView {
+    pub id: String,
+    pub name: String,
+    pub can_create_collections: bool,
+    pub is_owner: bool,
+}
+
+/// Collection as listed in the sidebar.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollectionView {
+    pub id: String,
+    pub name: String,
+    pub organization_id: String,
+    /// Items can be read but not added or changed.
+    pub view_only: bool,
+    /// May be renamed and deleted.
+    pub can_manage: bool,
+}
+
 /// Sidebar row combining built-in filters and user folders.
 #[derive(Debug, Clone)]
 pub struct SidebarEntry {

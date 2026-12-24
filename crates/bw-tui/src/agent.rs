@@ -98,11 +98,30 @@ pub fn socket_path(profile_id: &str) -> PathBuf {
     socket_dir().join(format!("{name}.sock"))
 }
 
+/// Where `unlock --mcp` leaves the session token for `bw-tui mcp`, which an AI app starts without
+/// the shell's `BW_SESSION`. Lives next to the socket and only as long as the daemon does.
+fn mcp_token_path(profile_id: &str) -> PathBuf {
+    socket_path(profile_id).with_extension("mcp")
+}
+
+pub fn write_mcp_token(profile_id: &str, token: &str) -> Result<()> {
+    vault_session::write_atomic(&mcp_token_path(profile_id), token.as_bytes())
+        .map_err(|e| anyhow!("save MCP access: {e}"))
+}
+
+pub fn read_mcp_token(profile_id: &str) -> Option<String> {
+    std::fs::read_to_string(mcp_token_path(profile_id)).ok()
+}
+
+fn remove_mcp_token(profile_id: &str) {
+    let _ = std::fs::remove_file(mcp_token_path(profile_id));
+}
+
 #[cfg(unix)]
 mod imp {
     use super::*;
     use std::io::{BufRead, BufReader, Read, Write};
-    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::process::{Command, Stdio};
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader as TokioBufReader};
@@ -269,6 +288,7 @@ mod imp {
         let path = socket_path(&profile_id);
         serve_loop(&listener, &mut session, &token, true).await;
         let _ = std::fs::remove_file(&path);
+        remove_mcp_token(&profile_id);
         Ok(())
     }
 
@@ -322,8 +342,13 @@ mod imp {
     fn bind_socket(profile_id: &str) -> Result<UnixListener> {
         let dir = socket_dir();
         ensure_dir(&dir).map_err(|e| anyhow!("create {}: {e}", dir.display()))?;
+        let owner = std::fs::metadata(&dir)?.uid();
+        if owner != unsafe { libc::getuid() } {
+            bail!("{} belongs to another user", dir.display());
+        }
         let path = socket_path(profile_id);
         let _ = std::fs::remove_file(&path);
+        remove_mcp_token(profile_id); // left over from a killed daemon
         let listener =
             UnixListener::bind(&path).with_context(|| format!("bind {}", path.display()))?;
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600))?;

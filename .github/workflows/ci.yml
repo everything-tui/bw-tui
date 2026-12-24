@@ -2,7 +2,7 @@ name: CI
 
 on:
   push:
-    branches: [main, master]
+    branches: [publish]
   pull_request:
 
 env:
@@ -63,4 +63,4 @@ jobs:
           done
           exit 1
       - name: integration tests
-        run: cargo test -p vault-session --test integration -- --nocapture
+        run: cargo test -p vault-session --test integration --test live_server -- --nocapture

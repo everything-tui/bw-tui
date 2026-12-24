@@ -9,8 +9,9 @@ use anyhow::{anyhow, bail, Context, Result};
 use base64::Engine;
 use serde_json::{json, Map, Value};
 use vault_session::{
-    item_matches_uri_decrypted, CardDraft, DecryptedItem, DecryptedUri, IdentityDraft, ItemType,
-    LoginDraft, NoteDraft, Session, SessionStatus, SshKeyDraft,
+    item_matches_uri_decrypted, CardDraft, DecryptedCollection, DecryptedField, DecryptedFieldType,
+    DecryptedFolder, DecryptedItem, DecryptedOrganization, DecryptedUri, IdentityDraft, ItemDraft,
+    ItemType, LoginDraft, NoteDraft, OrgPlacement, Session, SessionStatus, SshKeyDraft,
 };
 
 use crate::cli::{generate_value, GenerateOpts};
@@ -249,51 +250,154 @@ pub fn resolve_item<'a>(session: &'a Session, query: &str) -> Result<&'a Decrypt
     }
 }
 
+/// The one entry whose id or (case-insensitive) name is `query`.
+fn pick<'a, T>(
+    what: &str,
+    query: &str,
+    entries: impl Iterator<Item = &'a T>,
+    id_name: impl Fn(&T) -> (&str, &str),
+) -> Result<&'a T> {
+    let query = query.trim();
+    let mut named = Vec::new();
+    for entry in entries {
+        let (id, name) = id_name(entry);
+        if id == query {
+            return Ok(entry);
+        }
+        if name.to_lowercase() == query.to_lowercase() {
+            named.push(entry);
+        }
+    }
+    match named.as_slice() {
+        [] => bail!("{what} not found: {query}"),
+        [one] => Ok(*one),
+        many => bail!(
+            "several {what}s are called `{query}` — use an id: {}",
+            many.iter()
+                .map(|e| id_name(e).0)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 /// Folder id from id or (case-insensitive) name. `null` / `none` / empty → `None`.
 pub fn resolve_folder_id(session: &Session, query: &str) -> Result<Option<String>> {
     let q = query.trim();
     if q.is_empty() || q.eq_ignore_ascii_case("null") || q.eq_ignore_ascii_case("none") {
         return Ok(None);
     }
-    session
-        .folders()
-        .iter()
-        .find(|f| f.id == q || f.name.eq_ignore_ascii_case(q))
-        .map(|f| Some(f.id.clone()))
-        .ok_or_else(|| anyhow!("folder not found: {q}"))
+    Ok(Some(resolve_folder(session, q)?.id.clone()))
 }
 
-fn resolve_folder<'a>(
-    session: &'a Session,
-    query: &str,
-) -> Result<&'a vault_session::DecryptedFolder> {
-    session
-        .folders()
-        .iter()
-        .find(|f| f.id == query || f.name.eq_ignore_ascii_case(query))
-        .ok_or_else(|| anyhow!("folder not found: {query}"))
+fn resolve_folder<'a>(session: &'a Session, query: &str) -> Result<&'a DecryptedFolder> {
+    pick("folder", query, session.folders().iter(), |f| {
+        (&f.id, &f.name)
+    })
 }
 
+/// Collection by id or name, looking only in organization `org` when given.
 fn resolve_collection<'a>(
     session: &'a Session,
     query: &str,
-) -> Result<&'a vault_session::DecryptedCollection> {
-    session
+    org: Option<&str>,
+) -> Result<&'a DecryptedCollection> {
+    let candidates = session
         .collections()
         .iter()
-        .find(|c| c.id == query || c.name.eq_ignore_ascii_case(query))
-        .ok_or_else(|| anyhow!("collection not found: {query}"))
+        .filter(|c| org.is_none() || c.organization_id.as_deref() == org);
+    pick("collection", query, candidates, |c| (&c.id, &c.name))
 }
 
-fn resolve_org<'a>(
-    session: &'a Session,
-    query: &str,
-) -> Result<&'a vault_session::DecryptedOrganization> {
-    session
-        .organizations()
+fn resolve_org<'a>(session: &'a Session, query: &str) -> Result<&'a DecryptedOrganization> {
+    pick("organization", query, session.organizations().iter(), |o| {
+        (&o.id, &o.name)
+    })
+}
+
+/// Organization and collections for an item, each given by id or name.
+///
+/// The organization may be left out when collections are given, and the collections when the
+/// organization has only one that accepts items. `None` = personal vault.
+fn resolve_placement(
+    session: &Session,
+    org: Option<String>,
+    collections: &[String],
+) -> Result<Option<OrgPlacement>> {
+    let org_id = match (org, collections.first()) {
+        (Some(org), _) => resolve_org(session, &org)?.id.clone(),
+        (None, Some(first)) => resolve_collection(session, first, None)?
+            .organization_id
+            .clone()
+            .ok_or_else(|| anyhow!("collection has no organization"))?,
+        (None, None) => return Ok(None),
+    };
+    if collections.is_empty() {
+        let available = session
+            .share_targets()
+            .into_iter()
+            .find(|g| g.organization_id == org_id)
+            .map(|g| g.collections)
+            .unwrap_or_default();
+        return match available.as_slice() {
+            [] => bail!("this organization has no collection you can add items to"),
+            [one] => Ok(Some(OrgPlacement::new(org_id, vec![one.id.clone()]))),
+            many => bail!(
+                "choose at least one collection: {}",
+                many.iter()
+                    .map(|c| c.name.as_str())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        };
+    }
+    let ids = collections
         .iter()
-        .find(|o| o.id == query || o.name.eq_ignore_ascii_case(query))
-        .ok_or_else(|| anyhow!("organization not found: {query}"))
+        .map(|c| Ok(resolve_collection(session, c, Some(&org_id))?.id.clone()))
+        .collect::<Result<Vec<_>>>()?;
+    Ok(Some(OrgPlacement::new(org_id, ids)))
+}
+
+fn collection_json(session: &Session, c: &DecryptedCollection) -> Value {
+    let org = c
+        .organization_id
+        .as_deref()
+        .and_then(|id| session.organization(id));
+    json!({
+        "object": "collection", "id": c.id, "name": c.name,
+        "organizationId": c.organization_id,
+        "organizationName": org.map(|o| &o.name),
+        "readOnly": c.read_only && !org.is_some_and(|o| o.can_edit_any_collection()),
+        "canManage": session.can_manage_collection(c),
+    })
+}
+
+fn organization_json(o: &DecryptedOrganization) -> Value {
+    json!({
+        "object": "organization", "id": o.id, "name": o.name,
+        "canCreateCollections": o.can_create_collections(),
+    })
+}
+
+fn saved_item(session: &Session, id: &str) -> Value {
+    session
+        .get_item(id)
+        .map(item_json)
+        .unwrap_or_else(|| json!({ "id": id }))
+}
+
+fn saved_collection(session: &Session, id: &str) -> Value {
+    session
+        .collection(id)
+        .map(|c| collection_json(session, c))
+        .unwrap_or_else(|| json!({ "id": id }))
+}
+
+fn saved_organization(session: &Session, id: &str) -> Value {
+    session
+        .organization(id)
+        .map(organization_json)
+        .unwrap_or_else(|| json!({ "id": id }))
 }
 
 /// Scalar field of an item (`password`, `username`, `totp`, `uri`, `name`, `notes`, `custom:<n>`).
@@ -370,15 +474,6 @@ pub fn template_json(kind: &str) -> Result<Value> {
 // Drafts from JSON
 // ---------------------------------------------------------------------------
 
-#[allow(clippy::large_enum_variant)]
-enum AnyDraft {
-    Login(LoginDraft),
-    Note(NoteDraft),
-    Card(CardDraft),
-    Identity(IdentityDraft),
-    Ssh(SshKeyDraft),
-}
-
 fn item_type_of(v: &Value) -> Result<ItemType> {
     match v.get("type") {
         Some(Value::Number(n)) => Ok(ItemType::from_u8(n.as_u64().unwrap_or(0) as u8)),
@@ -394,13 +489,13 @@ fn item_type_of(v: &Value) -> Result<ItemType> {
     }
 }
 
-fn draft_from_json(v: &Value) -> Result<AnyDraft> {
+fn draft_from_json(v: &Value) -> Result<ItemDraft> {
     let ty = item_type_of(v)?;
     let name = opt_str(v, "/name").ok_or_else(|| anyhow!("item JSON is missing `name`"))?;
     let notes = opt_str(v, "/notes");
     let folder_id = opt_str(v, "/folderId");
     let favorite = v.get("favorite").and_then(Value::as_bool).unwrap_or(false);
-    let reprompt = v.get("reprompt").and_then(Value::as_u64).unwrap_or(0) != 0;
+    let reprompt = p_bool(v, "reprompt");
     Ok(match ty {
         ItemType::Login => {
             let uris = v
@@ -420,7 +515,7 @@ fn draft_from_json(v: &Value) -> Result<AnyDraft> {
                         .collect()
                 })
                 .unwrap_or_default();
-            AnyDraft::Login(LoginDraft {
+            ItemDraft::Login(LoginDraft {
                 name,
                 username: opt_str(v, "/login/username"),
                 password: opt_str(v, "/login/password"),
@@ -432,13 +527,14 @@ fn draft_from_json(v: &Value) -> Result<AnyDraft> {
                 reprompt,
             })
         }
-        ItemType::SecureNote => AnyDraft::Note(NoteDraft {
+        ItemType::SecureNote => ItemDraft::Note(NoteDraft {
             name,
             notes,
             folder_id,
             favorite,
+            reprompt,
         }),
-        ItemType::Card => AnyDraft::Card(CardDraft {
+        ItemType::Card => ItemDraft::Card(CardDraft {
             name,
             cardholder_name: opt_str(v, "/card/cardholderName"),
             brand: opt_str(v, "/card/brand"),
@@ -451,7 +547,7 @@ fn draft_from_json(v: &Value) -> Result<AnyDraft> {
             favorite,
             reprompt,
         }),
-        ItemType::Identity => AnyDraft::Identity(IdentityDraft {
+        ItemType::Identity => ItemDraft::Identity(IdentityDraft {
             name,
             title: opt_str(v, "/identity/title"),
             first_name: opt_str(v, "/identity/firstName"),
@@ -476,7 +572,7 @@ fn draft_from_json(v: &Value) -> Result<AnyDraft> {
             favorite,
             reprompt,
         }),
-        ItemType::SshKey => AnyDraft::Ssh(SshKeyDraft {
+        ItemType::SshKey => ItemDraft::SshKey(SshKeyDraft {
             name,
             private_key: opt_str(v, "/sshKey/privateKey"),
             public_key: opt_str(v, "/sshKey/publicKey"),
@@ -484,30 +580,42 @@ fn draft_from_json(v: &Value) -> Result<AnyDraft> {
             notes,
             folder_id,
             favorite,
+            reprompt,
         }),
         ItemType::Unknown => bail!("unsupported item type"),
     })
 }
 
-async fn create_from_draft(session: &mut Session, draft: &AnyDraft) -> Result<String> {
-    Ok(match draft {
-        AnyDraft::Login(d) => session.create_login(d).await?,
-        AnyDraft::Note(d) => session.create_note(d).await?,
-        AnyDraft::Card(d) => session.create_card(d).await?,
-        AnyDraft::Identity(d) => session.create_identity(d).await?,
-        AnyDraft::Ssh(d) => session.create_ssh_key(d).await?,
-    })
-}
-
-async fn update_from_draft(session: &mut Session, id: &str, draft: &AnyDraft) -> Result<()> {
-    match draft {
-        AnyDraft::Login(d) => session.update_login(id, d).await?,
-        AnyDraft::Note(d) => session.update_note(id, d).await?,
-        AnyDraft::Card(d) => session.update_card(id, d).await?,
-        AnyDraft::Identity(d) => session.update_identity(id, d).await?,
-        AnyDraft::Ssh(d) => session.update_ssh_key(id, d).await?,
-    }
-    Ok(())
+/// Custom fields of item JSON; `None` when the key is absent.
+fn fields_from_json(v: &Value) -> Result<Option<Vec<DecryptedField>>> {
+    let list = match v.get("fields") {
+        None => return Ok(None),
+        Some(Value::Null) => return Ok(Some(Vec::new())),
+        Some(Value::Array(list)) => list,
+        Some(_) => bail!("`fields` must be a list"),
+    };
+    list.iter()
+        .map(|f| {
+            let name = opt_str(f, "/name").ok_or_else(|| anyhow!("custom field without `name`"))?;
+            let value = match f.get("value") {
+                None | Some(Value::Null) => String::new(),
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+            };
+            let field_type = f.get("type").and_then(Value::as_u64).unwrap_or(0);
+            Ok(DecryptedField {
+                name,
+                value,
+                field_type: DecryptedFieldType::from_u8(u8::try_from(field_type)?),
+                linked_id: f
+                    .get("linkedId")
+                    .and_then(Value::as_u64)
+                    .map(u32::try_from)
+                    .transpose()?,
+            })
+        })
+        .collect::<Result<_>>()
+        .map(Some)
 }
 
 fn id_list(v: Option<&Value>) -> Vec<String> {
@@ -547,8 +655,12 @@ fn list_items(session: &Session, params: &Value) -> Result<Value> {
     let folder_filter = p_str(params, "folder").is_some();
     let type_filter = p_str(params, "type").map(|t| t.to_lowercase());
     let search = p_str(params, "search").map(|s| s.to_lowercase());
-    let collection = p_str(params, "collection");
-    let org = p_str(params, "organization");
+    let org = p_str(params, "organization")
+        .map(|q| resolve_org(session, &q).map(|o| o.id.clone()))
+        .transpose()?;
+    let collection = p_str(params, "collection")
+        .map(|q| resolve_collection(session, &q, org.as_deref()).map(|c| c.id.clone()))
+        .transpose()?;
     let trash = p_bool(params, "trash");
     let url = p_str(params, "url");
     let groups = if url.is_some() {
@@ -631,21 +743,15 @@ fn do_list(session: &Session, params: &Value) -> Result<Value> {
             ))
         }
         "collections" | "org-collections" => {
-            let org = p_str(params, "organization");
+            let org = p_str(params, "organization")
+                .map(|q| resolve_org(session, &q).map(|o| o.id.clone()))
+                .transpose()?;
             Ok(Value::Array(
                 session
                     .collections()
                     .iter()
-                    .filter(|c| {
-                        org.as_ref()
-                            .is_none_or(|o| c.organization_id.as_deref() == Some(o.as_str()))
-                    })
-                    .map(|c| {
-                        json!({
-                            "object": "collection", "id": c.id,
-                            "organizationId": c.organization_id, "name": c.name
-                        })
-                    })
+                    .filter(|c| org.is_none() || c.organization_id == org)
+                    .map(|c| collection_json(session, c))
                     .collect(),
             ))
         }
@@ -653,7 +759,7 @@ fn do_list(session: &Session, params: &Value) -> Result<Value> {
             session
                 .organizations()
                 .iter()
-                .map(|o| json!({ "object": "organization", "id": o.id, "name": o.name }))
+                .map(organization_json)
                 .collect(),
         )),
         "sends" => Ok(Value::Array(
@@ -724,16 +830,14 @@ async fn do_get(session: &mut Session, params: &Value) -> Result<Value> {
         }
         "collection" => {
             let q = p_req(params, "query")?;
-            let c = resolve_collection(session, &q)?;
-            Ok(json!({
-                "object": "collection", "id": c.id,
-                "organizationId": c.organization_id, "name": c.name
-            }))
+            Ok(collection_json(
+                session,
+                resolve_collection(session, &q, None)?,
+            ))
         }
         "organization" | "org" => {
             let q = p_req(params, "query")?;
-            let o = resolve_org(session, &q)?;
-            Ok(json!({ "object": "organization", "id": o.id, "name": o.name }))
+            Ok(organization_json(resolve_org(session, &q)?))
         }
         "template" => template_json(&p_req(params, "query")?),
         "fingerprint" => Ok(Value::String(session.fingerprint_phrase()?)),
@@ -753,6 +857,15 @@ async fn do_get(session: &mut Session, params: &Value) -> Result<Value> {
     }
 }
 
+/// Id of the collection in `query`, optionally narrowed by `organization`.
+fn param_collection(session: &Session, params: &Value) -> Result<String> {
+    let org = p_str(params, "organization")
+        .map(|q| resolve_org(session, &q).map(|o| o.id.clone()))
+        .transpose()?;
+    let q = p_req(params, "query")?;
+    Ok(resolve_collection(session, &q, org.as_deref())?.id.clone())
+}
+
 /// Run one operation against an unlocked session.
 pub async fn dispatch(session: &mut Session, method: &str, params: &Value) -> Result<Value> {
     session.touch();
@@ -761,6 +874,10 @@ pub async fn dispatch(session: &mut Session, method: &str, params: &Value) -> Re
         "sync" => {
             session.sync().await.context("sync")?;
             Ok(json!({ "synced": session.items().len() }))
+        }
+        "sync.changed" => {
+            session.sync_if_changed().await.context("sync")?;
+            Ok(Value::Null)
         }
         "list" => do_list(session, params),
         "get" => do_get(session, params).await,
@@ -792,41 +909,85 @@ pub async fn dispatch(session: &mut Session, method: &str, params: &Value) -> Re
             let item = params
                 .get("item")
                 .ok_or_else(|| anyhow!("missing parameter `item`"))?;
-            let mut draft_json = item.clone();
-            if let Some(f) = opt_str(&draft_json, "/folderId") {
-                let fid = resolve_folder_id(session, &f)?;
-                draft_json["folderId"] = json!(fid);
+            let mut item = item.clone();
+            if let Some(f) = opt_str(&item, "/folderId") {
+                item["folderId"] = json!(resolve_folder_id(session, &f)?);
             }
-            let draft = draft_from_json(&draft_json)?;
-            let id = create_from_draft(session, &draft).await?;
-            // Org target: created as personal, then shared into the organization.
-            if let Some(org) = opt_str(item, "/organizationId") {
-                let cols = id_list(item.get("collectionIds"));
-                session.share_item(&id, &org, &cols).await?;
-            }
-            let created = session
-                .get_item(&id)
-                .map(item_json)
-                .unwrap_or_else(|| json!({ "id": id }));
-            Ok(created)
+            let placement = resolve_placement(
+                session,
+                opt_str(&item, "/organizationId"),
+                &id_list(item.get("collectionIds")),
+            )?;
+            let draft = draft_from_json(&item)?;
+            let fields = fields_from_json(&item)?.unwrap_or_default();
+            let id = session
+                .create_item(&draft, &fields, placement.as_ref())
+                .await?;
+            Ok(saved_item(session, &id))
         }
         "item.edit" => {
             let q = p_req(params, "query")?;
-            let id = resolve_item(session, &q)?.id.clone();
-            let mut merged = item_json(session.get_item(&id).ok_or_else(|| anyhow!("not found"))?);
-            if let Some(patch) = params.get("item") {
-                deep_merge(&mut merged, patch);
-            }
+            let current = resolve_item(session, &q)?.clone();
+            let id = current.id.clone();
+            let mut merged = item_json(&current);
+            let no_changes = json!({});
+            let patch = params.get("item").unwrap_or(&no_changes);
+            deep_merge(&mut merged, patch);
+
+            // Check everything before the first change, so a bad request changes nothing.
             if let Some(f) = opt_str(&merged, "/folderId") {
-                let fid = resolve_folder_id(session, &f)?;
-                merged["folderId"] = json!(fid);
+                merged["folderId"] = json!(resolve_folder_id(session, &f)?);
             }
             let draft = draft_from_json(&merged)?;
-            update_from_draft(session, &id, &draft).await?;
-            Ok(session
-                .get_item(&id)
-                .map(item_json)
-                .unwrap_or_else(|| json!({ "id": id })))
+            if draft.item_type() != current.item_type {
+                bail!("the type of an existing item cannot be changed");
+            }
+            let fields = fields_from_json(patch)?;
+            let collections = id_list(patch.get("collectionIds"));
+            let org = opt_str(patch, "/organizationId");
+            let placement = match current.organization_id.clone() {
+                None => resolve_placement(session, org, &collections)?,
+                Some(own) => {
+                    if let Some(org) = org {
+                        if resolve_org(session, &org)?.id != own {
+                            bail!("items cannot be moved to another organization");
+                        }
+                    } else if patch.get("organizationId").is_some_and(Value::is_null) {
+                        bail!("organization items cannot be moved back to the personal vault");
+                    }
+                    if collections.is_empty() {
+                        None
+                    } else {
+                        resolve_placement(session, Some(own), &collections)?
+                    }
+                }
+            };
+
+            session.update_item(&id, &draft, fields.as_deref()).await?;
+            if let Some(p) = placement {
+                if current.organization_id.is_none() {
+                    session
+                        .share_item(&id, &p.organization_id, &p.collection_ids)
+                        .await?;
+                } else if p.collection_ids != current.collection_ids {
+                    session.set_item_collections(&id, &p.collection_ids).await?;
+                }
+            }
+            Ok(saved_item(session, &id))
+        }
+        "item.collections" => {
+            let q = p_req(params, "query")?;
+            let item = resolve_item(session, &q)?;
+            let (id, org) = (item.id.clone(), item.organization_id.clone());
+            let org = org.ok_or_else(|| anyhow!("item does not belong to an organization"))?;
+            let names = id_list(params.get("collections"));
+            if names.is_empty() {
+                bail!("missing parameter `collections`");
+            }
+            if let Some(p) = resolve_placement(session, Some(org), &names)? {
+                session.set_item_collections(&id, &p.collection_ids).await?;
+            }
+            Ok(saved_item(session, &id))
         }
         "item.delete" => {
             let q = p_req(params, "query")?;
@@ -862,15 +1023,51 @@ pub async fn dispatch(session: &mut Session, method: &str, params: &Value) -> Re
         "item.share" => {
             let q = p_req(params, "query")?;
             let id = resolve_item(session, &q)?.id.clone();
+            let placement = resolve_placement(
+                session,
+                Some(p_req(params, "organization")?),
+                &id_list(params.get("collections")),
+            )?
+            .ok_or_else(|| anyhow!("missing parameter `organization`"))?;
+            let (org, cols) = (placement.organization_id, placement.collection_ids);
+            session.share_item(&id, &org, &cols).await?;
+            Ok(json!({ "shared": id, "organizationId": org, "collectionIds": cols }))
+        }
+        "organization.create" => {
+            let name = p_req(params, "name")?;
+            let collection =
+                p_str(params, "collection").unwrap_or_else(|| "Default collection".into());
+            let id = session.create_organization(&name, &collection).await?;
+            Ok(saved_organization(session, &id))
+        }
+        "organization.edit" => {
+            let q = p_req(params, "query")?;
+            let id = resolve_org(session, &q)?.id.clone();
+            session
+                .rename_organization(&id, &p_req(params, "name")?)
+                .await?;
+            Ok(saved_organization(session, &id))
+        }
+        "collection.create" => {
             let org = resolve_org(session, &p_req(params, "organization")?)?
                 .id
                 .clone();
-            let mut cols = Vec::new();
-            for c in id_list(params.get("collections")) {
-                cols.push(resolve_collection(session, &c)?.id.clone());
-            }
-            session.share_item(&id, &org, &cols).await?;
-            Ok(json!({ "shared": id, "organizationId": org, "collectionIds": cols }))
+            let id = session
+                .create_collection(&org, &p_req(params, "name")?)
+                .await?;
+            Ok(saved_collection(session, &id))
+        }
+        "collection.edit" => {
+            let id = param_collection(session, params)?;
+            session
+                .rename_collection(&id, &p_req(params, "name")?)
+                .await?;
+            Ok(saved_collection(session, &id))
+        }
+        "collection.delete" => {
+            let id = param_collection(session, params)?;
+            session.delete_collection(&id).await?;
+            Ok(json!({ "deleted": id }))
         }
         "folder.create" => {
             let name = p_req(params, "name")?;
@@ -985,7 +1182,7 @@ mod tests {
                        "uris": [{ "match": 1, "uri": "https://a.example" }] }
         });
         match draft_from_json(&v).unwrap() {
-            AnyDraft::Login(d) => {
+            ItemDraft::Login(d) => {
                 assert_eq!(d.username.as_deref(), Some("me"));
                 assert_eq!(d.uris.len(), 1);
                 assert_eq!(d.uris[0].match_type, Some(1));

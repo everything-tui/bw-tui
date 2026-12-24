@@ -143,6 +143,12 @@ pub struct Organization {
     pub permissions: Option<OrgPermissions>,
     #[serde(default)]
     pub use_policies: Option<bool>,
+    /// Id of this account's membership; collection access lists refer to it.
+    #[serde(default)]
+    pub organization_user_id: Option<String>,
+    /// `false` when every member may create collections.
+    #[serde(default)]
+    pub limit_collection_creation: Option<bool>,
 }
 
 /// Collection-related slice of the profile's organization permissions (custom roles).

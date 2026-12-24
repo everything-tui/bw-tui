@@ -6,7 +6,7 @@ pub type Result<T> = std::result::Result<T, ApiError>;
 pub enum ApiError {
     #[error("{}", format_http(.0))]
     Http(reqwest::Error),
-    #[error("API error ({status}): {message}")]
+    #[error("{}", format_api(*.status, .message))]
     Api { status: u16, message: String },
     #[error("two-factor authentication required")]
     TwoFactorRequired {
@@ -47,6 +47,36 @@ impl ApiError {
     /// True when the server rejected credentials / tokens.
     pub fn is_auth_rejection(&self) -> bool {
         matches!(self, Self::Api { status, .. } if matches!(*status, 401 | 403))
+    }
+}
+
+/// One readable sentence; servers answer with nested JSON or whole HTML pages.
+fn format_api(status: u16, body: &str) -> String {
+    if status == 429 {
+        return "too many attempts — wait a minute, then try again".into();
+    }
+    let text = match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(json) => [
+            "/errorModel/message",
+            "/ErrorModel/Message",
+            "/message",
+            "/Message",
+            "/error_description",
+            "/error",
+        ]
+        .iter()
+        .filter_map(|path| json.pointer(path)?.as_str())
+        .map(str::trim)
+        .find(|m| !m.is_empty())
+        .unwrap_or_default()
+        .to_string(),
+        Err(_) if body.trim_start().starts_with('<') => String::new(),
+        Err(_) => body.trim().chars().take(200).collect(),
+    };
+    if text.is_empty() {
+        format!("the server answered with error {status}")
+    } else {
+        format!("{text} (error {status})")
     }
 }
 
@@ -106,4 +136,33 @@ fn format_http(err: &reqwest::Error) -> String {
         return format!("{target}: {rest}");
     }
     format!("{target}: {msg}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn shown(status: u16, message: &str) -> String {
+        ApiError::Api {
+            status,
+            message: message.into(),
+        }
+        .to_string()
+    }
+
+    #[test]
+    fn api_errors_are_readable() {
+        let body = r#"{"message":"","errorModel":{"message":"Username or password is incorrect. Try again"},"error":""}"#;
+        assert_eq!(
+            shown(400, body),
+            "Username or password is incorrect. Try again (error 400)"
+        );
+        assert!(shown(429, "{}").contains("wait a minute"));
+        assert_eq!(
+            shown(502, "<html>Bad gateway</html>"),
+            "the server answered with error 502"
+        );
+        assert_eq!(shown(404, ""), "the server answered with error 404");
+        assert_eq!(shown(400, "nope"), "nope (error 400)");
+    }
 }

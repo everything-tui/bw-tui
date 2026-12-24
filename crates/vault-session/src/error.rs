@@ -4,7 +4,7 @@ pub type Result<T> = std::result::Result<T, SessionError>;
 
 #[derive(Debug, Error)]
 pub enum SessionError {
-    #[error("API: {0}")]
+    #[error(transparent)]
     Api(#[from] vault_api::ApiError),
     #[error("crypto: {0}")]
     Crypto(#[from] vault_crypto::CryptoError),

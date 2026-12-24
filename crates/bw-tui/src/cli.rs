@@ -879,10 +879,19 @@ pub async fn cmd_create(ctx: &CliCtx, kind: &str, data: Option<&str>) -> Result<
             call(ctx, "item.create", json!({ "item": item })).await?
         }
         "folder" => {
-            let name = folder_name_input(&raw)?;
+            let name = name_input(&raw)?;
             call(ctx, "folder.create", json!({ "name": name })).await?
         }
-        other => bail!("unknown create target `{other}` (item|folder)"),
+        "collection" => {
+            let doc = api::parse_item_input(&raw)?;
+            let params = json!({ "name": doc["name"], "organization": doc["organizationId"] });
+            call(ctx, "collection.create", params).await?
+        }
+        "organization" => {
+            let name = name_input(&raw)?;
+            call(ctx, "organization.create", json!({ "name": name })).await?
+        }
+        other => bail!("unknown create target `{other}` (item|folder|collection|organization)"),
     };
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
@@ -897,21 +906,22 @@ pub async fn cmd_edit(ctx: &CliCtx, kind: &str, id: &str, data: Option<&str>) ->
             let item = api::parse_item_input(&raw)?;
             call(ctx, "item.edit", json!({ "query": id, "item": item })).await?
         }
-        "folder" => {
-            let name = folder_name_input(&raw)?;
-            call(ctx, "folder.edit", json!({ "query": id, "name": name })).await?
+        "folder" | "collection" | "organization" => {
+            let name = name_input(&raw)?;
+            let params = json!({ "query": id, "name": name });
+            call(ctx, &format!("{kind}.edit"), params).await?
         }
-        other => bail!("unknown edit target `{other}` (item|folder)"),
+        other => bail!("unknown edit target `{other}` (item|folder|collection|organization)"),
     };
     println!("{}", serde_json::to_string_pretty(&v)?);
     Ok(())
 }
 
-/// Accept a bare folder name, a `{"name": …}` JSON document, or its base64 encoding.
-fn folder_name_input(raw: &str) -> Result<String> {
+/// Accept a bare name, a `{"name": …}` JSON document, or its base64 encoding.
+fn name_input(raw: &str) -> Result<String> {
     let raw = raw.trim();
     if raw.is_empty() {
-        bail!("folder name is required");
+        bail!("a name is required");
     }
     if raw.starts_with('{') {
         let v = api::parse_item_input(raw)?;
@@ -925,6 +935,12 @@ fn folder_name_input(raw: &str) -> Result<String> {
 }
 
 /// `delete folder <id|name>`.
+pub async fn cmd_delete_collection(ctx: &CliCtx, query: &str) -> Result<()> {
+    let v = call(ctx, "collection.delete", json!({ "query": query })).await?;
+    println!("deleted\t{}", v["deleted"].as_str().unwrap_or(query));
+    Ok(())
+}
+
 pub async fn cmd_delete_folder(ctx: &CliCtx, query: &str) -> Result<()> {
     let v = call(ctx, "folder.delete", json!({ "query": query })).await?;
     println!("deleted\t{}", v["deleted"].as_str().unwrap_or(query));
@@ -954,8 +970,8 @@ mod tests {
 
     #[test]
     fn folder_input_forms() {
-        assert_eq!(folder_name_input("Work\n").unwrap(), "Work");
-        assert_eq!(folder_name_input(r#"{"name":"X"}"#).unwrap(), "X");
-        assert!(folder_name_input("  ").is_err());
+        assert_eq!(name_input("Work\n").unwrap(), "Work");
+        assert_eq!(name_input(r#"{"name":"X"}"#).unwrap(), "X");
+        assert!(name_input("  ").is_err());
     }
 }

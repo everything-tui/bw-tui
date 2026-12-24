@@ -17,6 +17,7 @@ use zeroize::Zeroize;
 
 use crate::clipboard::ClipboardService;
 use crate::decrypt::{build_index, resolve_cipher_key};
+use crate::device::device_id;
 use crate::domains::parse_domains;
 use crate::error::{Result, SessionError};
 use crate::fingerprint::fingerprint_phrase_from_public_der;
@@ -82,6 +83,7 @@ pub fn plaintext_token_allowed(profile_allow_plaintext: bool) -> bool {
 }
 
 mod auth_flows;
+mod manage;
 mod org;
 mod power;
 
@@ -116,6 +118,8 @@ pub struct Session {
     /// `None` forces the next [`Session::sync_if_changed`] to do a full sync.
     revision_ms: Option<i64>,
     allow_plaintext_token: bool,
+    /// Keep the login on disk for the next start; off means it ends with the process.
+    remember: bool,
     /// Set when refresh token was written to disk because secure storage failed.
     pub storage_warning: Option<String>,
     insecure_http: bool,
@@ -138,8 +142,10 @@ impl Session {
 
     /// Create a session that persists auth under `data_dir` (typically a profile directory).
     pub fn with_data_dir(server_url: &str, data_dir: PathBuf) -> Result<Self> {
-        let client = VaultClient::new(ClientConfig::new(server_url)?)?;
         let _ = ensure_dir(&data_dir);
+        let mut config = ClientConfig::new(server_url)?;
+        config.device_id = device_id(&data_dir);
+        let client = VaultClient::new(config)?;
         Ok(Self {
             client,
             email: None,
@@ -159,6 +165,7 @@ impl Session {
             offline: false,
             revision_ms: None,
             allow_plaintext_token: false,
+            remember: true,
             storage_warning: None,
             insecure_http: is_insecure_http(server_url),
             two_factor_device_token: None,
@@ -170,6 +177,11 @@ impl Session {
             item_keys_on_create: true,
             data_dir,
         })
+    }
+
+    /// With `false`, nothing that could restore this login is written to disk.
+    pub fn set_remember(&mut self, remember: bool) {
+        self.remember = remember;
     }
 
     pub fn set_allow_plaintext_token(&mut self, allow: bool) {
@@ -551,7 +563,7 @@ impl Session {
                 self.private_key_enc = token.private_key.clone();
                 self.master_key = Some(master);
                 self.status = SessionStatus::Locked;
-                self.persist_auth()?;
+                self.save_login();
                 // Auto-unlock with the password we already have
                 self.unlock_with_master()?;
                 self.sync().await?;
@@ -676,7 +688,7 @@ impl Session {
         self.private_key_enc = token.private_key.clone();
         self.master_key = Some(master);
         self.status = SessionStatus::Locked;
-        self.persist_auth()?;
+        self.save_login();
         self.unlock_with_master()?;
         self.sync().await?;
         Ok(LoginResult::Success)
@@ -1005,6 +1017,13 @@ impl Session {
     }
 
     pub fn fingerprint_phrase(&self) -> Result<String> {
+        Ok(fingerprint_phrase_from_public_der(
+            &self.account_public_key_der()?,
+        ))
+    }
+
+    /// SPKI DER of this account's public key, derived from its private key.
+    fn account_public_key_der(&self) -> Result<Vec<u8>> {
         use rsa::pkcs8::{DecodePrivateKey, EncodePublicKey};
         use rsa::RsaPrivateKey;
         let user_key = self.user_key.as_ref().ok_or(SessionError::Locked)?;
@@ -1015,13 +1034,12 @@ impl Session {
         let private_der = decrypt_private_key(private_enc, user_key)?;
         let private = RsaPrivateKey::from_pkcs8_der(&private_der)
             .map_err(|e| SessionError::Other(e.to_string()))?;
-        let public_der = private
+        Ok(private
             .to_public_key()
             .to_public_key_der()
             .map_err(|e| SessionError::Other(e.to_string()))?
             .as_bytes()
-            .to_vec();
-        Ok(fingerprint_phrase_from_public_der(&public_der))
+            .to_vec())
     }
 
     pub async fn request_password_hint(&self) -> Result<()> {
@@ -1407,6 +1425,7 @@ impl Session {
                     notes: item.notes.clone(),
                     folder_id: item.folder_id.clone(),
                     favorite: item.favorite,
+                    reprompt: item.reprompt,
                 };
                 self.create_note(&draft).await
             }
@@ -1463,6 +1482,7 @@ impl Session {
                     notes: item.notes.clone(),
                     folder_id: item.folder_id.clone(),
                     favorite: item.favorite,
+                    reprompt: item.reprompt,
                 };
                 self.create_ssh_key(&draft).await
             }
@@ -1576,6 +1596,7 @@ impl Session {
     pub async fn update_login(&mut self, id: &str, draft: &LoginDraft) -> Result<()> {
         self.ensure_online()?;
         let item = self.get_item(id).ok_or(SessionError::NotFound)?.clone();
+        self.ensure_item_editable(&item)?;
         let cipher_key = self.resolve_item_cipher_key(id)?;
         let user_id = self.user_id()?;
         let mut req = encrypt_login(draft, &cipher_key, user_id)?;
@@ -1608,6 +1629,15 @@ impl Session {
                     history.truncate(5);
                 }
             }
+            if let Some(login_req) = req.login.as_mut() {
+                login_req.password_revision_date = if password_changed {
+                    Some(chrono::Utc::now().to_rfc3339())
+                } else {
+                    raw.login
+                        .as_ref()
+                        .and_then(|l| l.password_revision_date.clone())
+                };
+            }
             req.password_history = if history.is_empty() {
                 None
             } else {
@@ -1617,6 +1647,26 @@ impl Session {
 
         self.client.update_cipher(id, &req).await?;
         self.sync().await?;
+        Ok(())
+    }
+
+    /// Save an edited item of any type. `fields` replaces the custom fields; `None` keeps them.
+    pub async fn update_item(
+        &mut self,
+        id: &str,
+        draft: &ItemDraft,
+        fields: Option<&[DecryptedField]>,
+    ) -> Result<()> {
+        match draft {
+            ItemDraft::Login(d) => self.update_login(id, d).await?,
+            ItemDraft::Note(d) => self.update_note(id, d).await?,
+            ItemDraft::Card(d) => self.update_card(id, d).await?,
+            ItemDraft::Identity(d) => self.update_identity(id, d).await?,
+            ItemDraft::SshKey(d) => self.update_ssh_key(id, d).await?,
+        }
+        if let Some(fields) = fields {
+            self.update_custom_fields(id, fields).await?;
+        }
         Ok(())
     }
 
@@ -1662,18 +1712,7 @@ impl Session {
             encrypted_for: Self::cipher_encrypted_for(&raw, user_id),
         };
         // Name/notes on raw are already encrypted; keep them.
-        let enc_fields: Result<Vec<_>> = fields
-            .iter()
-            .map(|f| {
-                Ok(vault_api::CipherField {
-                    field_type: f.field_type.as_u8(),
-                    name: Some(encrypt_with_key(&f.name, &cipher_key)?),
-                    value: Some(encrypt_with_key(&f.value, &cipher_key)?),
-                    linked_id: f.linked_id,
-                })
-            })
-            .collect();
-        req.fields = Some(enc_fields?);
+        req.fields = Some(encrypt_fields(fields, &cipher_key)?);
         self.client.update_cipher(id, &req).await?;
         self.sync().await?;
         Ok(())
@@ -1813,6 +1852,8 @@ impl Session {
 
     pub async fn create_folder(&mut self, name: &str) -> Result<String> {
         self.ensure_online()?;
+        let name = manage::required(name, "folder")?;
+        self.ensure_folder_name_free(name, None)?;
         let user_key = self.user_key.as_ref().ok_or(SessionError::Locked)?;
         let enc_name = encrypt_with_key(name, user_key)?;
         let folder = self.client.create_folder(&enc_name).await?;
@@ -1823,10 +1864,23 @@ impl Session {
 
     pub async fn rename_folder(&mut self, id: &str, name: &str) -> Result<()> {
         self.ensure_online()?;
+        let name = manage::required(name, "folder")?;
+        self.ensure_folder_name_free(name, Some(id))?;
         let user_key = self.user_key.as_ref().ok_or(SessionError::Locked)?;
         let enc_name = encrypt_with_key(name, user_key)?;
         self.client.update_folder(id, &enc_name).await?;
         self.sync().await?;
+        Ok(())
+    }
+
+    fn ensure_folder_name_free(&self, name: &str, own_id: Option<&str>) -> Result<()> {
+        if self
+            .folders()
+            .iter()
+            .any(|f| f.name == name && Some(f.id.as_str()) != own_id)
+        {
+            return Err(manage::already_exists("folder", name));
+        }
         Ok(())
     }
 
@@ -1837,7 +1891,18 @@ impl Session {
         Ok(())
     }
 
+    /// Save a fresh login. Failing to must not undo it; the user only has to sign in again next
+    /// time, so tell them.
+    fn save_login(&mut self) {
+        if let Err(e) = self.persist_auth() {
+            self.storage_warning = Some(format!("This login will not be remembered: {e}"));
+        }
+    }
+
     fn persist_auth(&mut self) -> Result<()> {
+        if !self.remember {
+            return Ok(());
+        }
         let Some(email) = &self.email else {
             return Ok(());
         };
@@ -1921,24 +1986,24 @@ impl Session {
         vault_cache::clear(data_dir);
     }
 
-    fn resolve_refresh_token(data_dir: &Path, auth: &PersistedAuth) -> Option<String> {
-        if let Some(id) = profile_id_from_data_dir(data_dir) {
-            match get_refresh_token(&id) {
-                Ok(Some(t)) if !t.is_empty() => return Some(t),
-                Ok(_) => {}
-                Err(e) => {
-                    tracing::warn!(
-                        profile_id = %id,
-                        error = %e,
-                        "failed to read refresh token from secure storage; trying disk"
-                    );
-                }
+    fn resolve_refresh_token(data_dir: &Path, auth: &PersistedAuth) -> Result<Option<String>> {
+        let stored = match profile_id_from_data_dir(data_dir) {
+            Some(id) => get_refresh_token(&id),
+            None => Ok(None),
+        };
+        let on_disk = auth.refresh_token.clone().filter(|t| !t.is_empty());
+        match stored {
+            Ok(Some(t)) if !t.is_empty() => Ok(Some(t)),
+            Ok(_) => Ok(on_disk),
+            Err(e) if on_disk.is_some() => {
+                tracing::warn!(error = %e, "secure storage unavailable; using auth.json");
+                Ok(on_disk)
             }
+            // Unreadable is not the same as absent: a locked keychain must not end the login.
+            Err(e) => Err(SessionError::Other(format!(
+                "could not read the saved login from secure storage: {e}"
+            ))),
         }
-        auth.refresh_token
-            .as_ref()
-            .filter(|t| !t.is_empty())
-            .cloned()
     }
 
     /// Restore a locked session from `auth.json` in `data_dir` if the server URL matches.
@@ -1976,6 +2041,8 @@ impl Session {
         if !path.exists() {
             return Ok(None);
         }
+        // Before anything below can drop the saved login, which used to be the only copy.
+        let device_id = device_id(&data_dir);
         let json = std::fs::read_to_string(&path)?;
         let auth: PersistedAuth =
             serde_json::from_str(&json).map_err(|e| SessionError::Other(e.to_string()))?;
@@ -1984,14 +2051,14 @@ impl Session {
                 let _ = scrub_refresh_token_from_auth_file(&data_dir);
             }
         }
-        let Some(refresh) = Self::resolve_refresh_token(&data_dir, &auth) else {
+        let Some(refresh) = Self::resolve_refresh_token(&data_dir, &auth)? else {
             // Metadata without a usable refresh token — treat as logged out.
             Self::clear_persisted_auth(&data_dir);
             return Ok(None);
         };
         let server_url = auth.server_url.clone();
         let mut config = ClientConfig::new(&server_url)?;
-        config.device_id = auth.device_id.clone();
+        config.device_id = device_id;
         let mut client = VaultClient::new(config)?;
         client.set_tokens(String::new(), Some(refresh));
 
@@ -2034,6 +2101,7 @@ impl Session {
             offline: false,
             revision_ms: None,
             allow_plaintext_token,
+            remember: true,
             storage_warning: None,
             insecure_http: is_insecure_http(&server_url),
             two_factor_device_token: auth.two_factor_device_token.clone(),
@@ -2101,6 +2169,23 @@ fn opt_enc(key: &UserKey, v: &Option<String>) -> Result<Option<String>> {
     v.as_ref()
         .map(|s| encrypt_with_key(s, key).map_err(Into::into))
         .transpose()
+}
+
+fn encrypt_fields(
+    fields: &[DecryptedField],
+    key: &SymmetricCryptoKey,
+) -> Result<Vec<vault_api::CipherField>> {
+    fields
+        .iter()
+        .map(|f| {
+            Ok(vault_api::CipherField {
+                field_type: f.field_type.as_u8(),
+                name: Some(encrypt_with_key(&f.name, key)?),
+                value: Some(encrypt_with_key(&f.value, key)?),
+                linked_id: f.linked_id,
+            })
+        })
+        .collect()
 }
 
 fn encrypt_login_uris(key: &UserKey, uris: &[DecryptedUri]) -> Option<Vec<LoginUri>> {
@@ -2181,7 +2266,7 @@ fn encrypt_note(draft: &NoteDraft, key: &UserKey, user_id: &str) -> Result<Ciphe
         notes: opt_enc(key, &draft.notes)?,
         folder_id: draft.folder_id.clone(),
         favorite: draft.favorite,
-        reprompt: Some(0),
+        reprompt: Some(u8::from(draft.reprompt)),
         login: None,
         secure_note: Some(CipherSecureNote { note_type: Some(0) }),
         card: None,
@@ -2282,7 +2367,7 @@ fn encrypt_ssh_key(draft: &SshKeyDraft, key: &UserKey, user_id: &str) -> Result<
         notes: opt_enc(key, &draft.notes)?,
         folder_id: draft.folder_id.clone(),
         favorite: draft.favorite,
-        reprompt: Some(0),
+        reprompt: Some(u8::from(draft.reprompt)),
         login: None,
         secure_note: None,
         card: None,
@@ -2565,7 +2650,12 @@ mod tests {
 
             let auth = read_auth(&dir);
             assert!(auth.refresh_token.is_none());
-            assert_eq!(mem.get("work").unwrap().as_deref(), Some("refresh-secret"));
+            assert_eq!(
+                mem.get(&profile_id_from_data_dir(&dir).unwrap())
+                    .unwrap()
+                    .as_deref(),
+                Some("refresh-secret")
+            );
         });
     }
 
@@ -2603,7 +2693,12 @@ mod tests {
             session.persist_auth().unwrap();
             let auth = read_auth(&dir);
             assert!(auth.refresh_token.is_none());
-            assert_eq!(mem.get("work").unwrap().as_deref(), Some("refresh-new"));
+            assert_eq!(
+                mem.get(&profile_id_from_data_dir(&dir).unwrap())
+                    .unwrap()
+                    .as_deref(),
+                Some("refresh-new")
+            );
         });
     }
 
@@ -2626,13 +2721,14 @@ mod tests {
     fn resolve_refresh_prefers_secure_storage_over_disk() {
         let mem = Arc::new(MemoryRefreshTokenStore::new());
         with_refresh_token_store_for_tests(mem.clone(), || {
-            mem.set("work", "from-keyring").unwrap();
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("profiles/work");
+            let id = profile_id_from_data_dir(&dir).unwrap();
+            mem.set(&id, "from-keyring").unwrap();
             write_dummy_auth(&dir, Some("from-disk"));
             let auth = read_auth(&dir);
             let resolved = Session::resolve_refresh_token(&dir, &auth).unwrap();
-            assert_eq!(resolved, "from-keyring");
+            assert_eq!(resolved.as_deref(), Some("from-keyring"));
         });
     }
 
@@ -2651,7 +2747,9 @@ mod tests {
             let auth = read_auth(&dir);
             assert_eq!(auth.refresh_token.as_deref(), Some("legacy"));
             assert_eq!(
-                Session::resolve_refresh_token(&dir, &auth).as_deref(),
+                Session::resolve_refresh_token(&dir, &auth)
+                    .unwrap()
+                    .as_deref(),
                 Some("legacy")
             );
         });
@@ -2661,13 +2759,17 @@ mod tests {
     fn clear_removes_secure_storage_entry() {
         let mem = Arc::new(MemoryRefreshTokenStore::new());
         with_refresh_token_store_for_tests(mem.clone(), || {
-            mem.set("work", "tok").unwrap();
             let tmp = tempfile::tempdir().unwrap();
             let dir = tmp.path().join("profiles/work");
+            let id = profile_id_from_data_dir(&dir).unwrap();
+            mem.set(&id, "tok").unwrap();
             write_dummy_auth(&dir, None);
             Session::clear_persisted_auth(&dir);
             assert!(!dir.join("auth.json").exists());
-            assert_eq!(mem.get("work").unwrap(), None);
+            assert_eq!(
+                mem.get(&profile_id_from_data_dir(&dir).unwrap()).unwrap(),
+                None
+            );
         });
     }
 
