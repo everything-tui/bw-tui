@@ -106,35 +106,6 @@ pub fn is_insecure_http(url: &str) -> bool {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn normalizes_bare_host_to_https() {
-        assert_eq!(
-            normalize_server_url("vault.example.com").unwrap(),
-            "https://vault.example.com"
-        );
-    }
-
-    #[test]
-    fn keeps_http_and_strips_slash() {
-        assert_eq!(
-            normalize_server_url("http://127.0.0.1:8080/").unwrap(),
-            "http://127.0.0.1:8080"
-        );
-    }
-
-    #[test]
-    fn insecure_http_flags_remote_only() {
-        assert!(is_insecure_http("http://vault.example.com"));
-        assert!(!is_insecure_http("https://vault.example.com"));
-        assert!(!is_insecure_http("http://127.0.0.1:8080"));
-        assert!(!is_insecure_http("http://localhost:8080"));
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct VaultClient {
     http: Client,
@@ -945,4 +916,33 @@ fn extract_2fa_providers(v: &serde_json::Value) -> Vec<u8> {
         return obj.keys().filter_map(|k| k.parse::<u8>().ok()).collect();
     }
     Vec::new()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn normalizes_bare_host_to_https() {
+        assert_eq!(
+            normalize_server_url("vault.example.com").unwrap(),
+            "https://vault.example.com"
+        );
+    }
+
+    #[test]
+    fn keeps_http_and_strips_slash() {
+        assert_eq!(
+            normalize_server_url("http://127.0.0.1:8080/").unwrap(),
+            "http://127.0.0.1:8080"
+        );
+    }
+
+    #[test]
+    fn insecure_http_flags_remote_only() {
+        assert!(is_insecure_http("http://vault.example.com"));
+        assert!(!is_insecure_http("https://vault.example.com"));
+        assert!(!is_insecure_http("http://127.0.0.1:8080"));
+        assert!(!is_insecure_http("http://localhost:8080"));
+    }
 }

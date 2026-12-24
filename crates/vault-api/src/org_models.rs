@@ -228,66 +228,6 @@ pub struct EmergencyAccessView {
     pub ciphers: Vec<crate::models::Cipher>,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn bulk_share_cipher_flattens_id_and_cipher() {
-        let item = BulkShareCipher {
-            id: "abc".into(),
-            cipher: CipherRequest {
-                cipher_type: 1,
-                name: "2.x|y|z".into(),
-                encrypted_for: "u".into(),
-                ..Default::default()
-            },
-        };
-        let v = serde_json::to_value(&item).unwrap();
-        assert_eq!(v["id"], "abc");
-        assert_eq!(v["type"], 1);
-        assert_eq!(v["name"], "2.x|y|z");
-        assert_eq!(v["encryptedFor"], "u");
-    }
-
-    #[test]
-    fn share_request_uses_camel_case_collection_ids() {
-        let req = CipherShareRequest {
-            cipher: CipherRequest {
-                organization_id: Some("org".into()),
-                ..Default::default()
-            },
-            collection_ids: vec!["c1".into()],
-        };
-        let v = serde_json::to_value(&req).unwrap();
-        assert_eq!(v["collectionIds"][0], "c1");
-        assert_eq!(v["cipher"]["organizationId"], "org");
-    }
-
-    #[test]
-    fn move_request_serializes_null_folder() {
-        let v = serde_json::to_value(CipherMoveRequest {
-            ids: vec!["a".into()],
-            folder_id: None,
-        })
-        .unwrap();
-        assert!(v["folderId"].is_null());
-    }
-
-    #[test]
-    fn emergency_list_deserializes() {
-        let json = r#"{"data":[{"id":"1","status":2,"type":1,"waitTimeDays":7,
-            "granteeId":"g","email":"a@b.c","name":"A","object":"emergencyAccessGranteeDetails"}],
-            "object":"list"}"#;
-        let list: ListResponse<EmergencyAccessEntry> = serde_json::from_str(json).unwrap();
-        assert_eq!(list.data.len(), 1);
-        let e = &list.data[0];
-        assert_eq!(e.status_kind(), Some(EmergencyAccessStatus::Confirmed));
-        assert_eq!(e.type_kind(), Some(EmergencyAccessType::Takeover));
-        assert_eq!(e.wait_time_days, 7);
-    }
-}
-
 /// Body for `POST /organizations`.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -363,4 +303,64 @@ pub struct CollectionDetails {
     pub external_id: Option<String>,
     pub groups: Vec<CollectionAccess>,
     pub users: Vec<CollectionAccess>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bulk_share_cipher_flattens_id_and_cipher() {
+        let item = BulkShareCipher {
+            id: "abc".into(),
+            cipher: CipherRequest {
+                cipher_type: 1,
+                name: "2.x|y|z".into(),
+                encrypted_for: "u".into(),
+                ..Default::default()
+            },
+        };
+        let v = serde_json::to_value(&item).unwrap();
+        assert_eq!(v["id"], "abc");
+        assert_eq!(v["type"], 1);
+        assert_eq!(v["name"], "2.x|y|z");
+        assert_eq!(v["encryptedFor"], "u");
+    }
+
+    #[test]
+    fn share_request_uses_camel_case_collection_ids() {
+        let req = CipherShareRequest {
+            cipher: CipherRequest {
+                organization_id: Some("org".into()),
+                ..Default::default()
+            },
+            collection_ids: vec!["c1".into()],
+        };
+        let v = serde_json::to_value(&req).unwrap();
+        assert_eq!(v["collectionIds"][0], "c1");
+        assert_eq!(v["cipher"]["organizationId"], "org");
+    }
+
+    #[test]
+    fn move_request_serializes_null_folder() {
+        let v = serde_json::to_value(CipherMoveRequest {
+            ids: vec!["a".into()],
+            folder_id: None,
+        })
+        .unwrap();
+        assert!(v["folderId"].is_null());
+    }
+
+    #[test]
+    fn emergency_list_deserializes() {
+        let json = r#"{"data":[{"id":"1","status":2,"type":1,"waitTimeDays":7,
+            "granteeId":"g","email":"a@b.c","name":"A","object":"emergencyAccessGranteeDetails"}],
+            "object":"list"}"#;
+        let list: ListResponse<EmergencyAccessEntry> = serde_json::from_str(json).unwrap();
+        assert_eq!(list.data.len(), 1);
+        let e = &list.data[0];
+        assert_eq!(e.status_kind(), Some(EmergencyAccessStatus::Confirmed));
+        assert_eq!(e.type_kind(), Some(EmergencyAccessType::Takeover));
+        assert_eq!(e.wait_time_days, 7);
+    }
 }
